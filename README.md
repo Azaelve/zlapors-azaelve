@@ -1,4 +1,4 @@
-# Azaelve
+# zlapors/azaelve
 
 Platform artikel publik pseudonim yang mengutamakan privasi penulis dan mudah dicari pembaca.
 Live: https://azaelve.cv
