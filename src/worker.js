@@ -1,4 +1,4 @@
-// Zlapors — platform artikel publik pseudonim, privasi-first.
+// Azaelve — platform artikel publik pseudonim, privasi-first.
 // Cloudflare Worker + D1. Tanpa email wajib, tanpa analytics, tanpa menyimpan IP pembaca/penulis.
 const CATEGORIES = ["Teknologi","Anime & Manga","Game","Cerita","Panduan","Opini","Sains","Sejarah","Musik","Film"];
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -73,6 +73,9 @@ async function ensureDB(env){
 `CREATE TABLE IF NOT EXISTS oauth_pending(token_hash TEXT PRIMARY KEY,provider TEXT NOT NULL,provider_id_hash TEXT NOT NULL,suggested TEXT DEFAULT '',link_user_id INTEGER,expires_at INTEGER NOT NULL)`,
 `CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)`];
     for(const s of stmts) await env.DB.prepare(s).run();
+    // Rename Zlapors -> Azaelve untuk data sistem lama (idempoten, hanya akun/artikel sistem).
+    await env.DB.prepare("UPDATE users SET username=CASE WHEN NOT EXISTS(SELECT 1 FROM users WHERE username='azaelve' AND id<>1) THEN 'azaelve' ELSE username END,bio=REPLACE(bio,'Zlapors','Azaelve') WHERE id=1 AND role='system'").run();
+    await env.DB.prepare("UPDATE articles SET title=REPLACE(title,'Zlapors','Azaelve'),body=REPLACE(body,'Zlapors','Azaelve'),tags=REPLACE(tags,'zlapors','azaelve'),slug=REPLACE(slug,'zlapors','azaelve') WHERE author_id=1").run();
     const cols=(await env.DB.prepare("PRAGMA table_info(users)").all()).results.map(c=>c.name);
     for(const [col,def] of [["display_name","TEXT DEFAULT ''"],["website","TEXT DEFAULT ''"],["location","TEXT DEFAULT ''"]])
       if(!cols.includes(col)) await env.DB.prepare(`ALTER TABLE users ADD COLUMN ${col} ${def}`).run();
@@ -91,13 +94,13 @@ async function ensureDB(env){
     const a=await env.DB.prepare("SELECT COUNT(*) n FROM articles").first();
     if(!a.n){
       // Penulis sistem internal, tidak bisa login (hash acak tidak diketahui).
-      await env.DB.prepare("INSERT OR IGNORE INTO users(id,username,pass_hash,salt,bio,role,created_at) VALUES(1,'zlapors',?,?,'Akun sistem Zlapors.','system',?)")
+      await env.DB.prepare("INSERT OR IGNORE INTO users(id,username,pass_hash,salt,bio,role,created_at) VALUES(1,'azaelve',?,?,'Akun sistem Azaelve.','system',?)")
         .bind(randToken(24),randToken(16),now()).run();
       const seeds=[
-["Selamat datang di Zlapors","Panduan","zlapors,panduan,privasi","panduan",
-`## Apa itu Zlapors
+["Selamat datang di Azaelve","Panduan","azaelve,panduan,privasi","panduan",
+`## Apa itu Azaelve
 
-Zlapors adalah tempat menulis artikel publik dengan nama samaran. Pembaca bisa mencari artikel berdasarkan kata kunci, kategori, tag, hub, atau penulis, tanpa harus membuat akun.
+Azaelve adalah tempat menulis artikel publik dengan nama samaran. Pembaca bisa mencari artikel berdasarkan kata kunci, kategori, tag, hub, atau penulis, tanpa harus membuat akun.
 
 ## Cara mulai menulis
 
@@ -109,10 +112,10 @@ Zlapors adalah tempat menulis artikel publik dengan nama samaran. Pembaca bisa m
 ## Prinsip
 
 Tampilan dibuat sederhana seperti ensiklopedia: putih bersih, fokus pada teks, sidebar, infobox, dan daftar isi. Tidak ada iklan dan tidak ada pelacak analitik.`],
-["Privasi penulis di Zlapors: yang dilindungi dan batasnya","Teknologi","privasi,pseudonim,keamanan","teknologi",
+["Privasi penulis di Azaelve: yang dilindungi dan batasnya","Teknologi","privasi,pseudonim,keamanan","teknologi",
 `## Yang tidak diminta
 
-Zlapors tidak meminta nama asli, email, nomor telepon, atau foto profil. Identitas publikmu adalah username samaran yang kamu pilih.
+Azaelve tidak meminta nama asli, email, nomor telepon, atau foto profil. Identitas publikmu adalah username samaran yang kamu pilih.
 
 ## Yang tidak disimpan aplikasi
 
@@ -176,7 +179,7 @@ function oauthButtons(env){
       : `<span class="disabled" title="Pemilik situs belum mengaktifkan login ${o.label}"><span class="mark">${o.mark}</span> ${o.label} (belum aktif)</span>`;
   };
   return `<div class="oauth">${btn("google")}${btn("github")}</div>
-<p class="meta">Login Google/GitHub hanya dipakai untuk membuktikan akunmu. Zlapors tidak menyimpan email atau nama aslimu; kamu tetap memilih username samaran.</p>
+<p class="meta">Login Google/GitHub hanya dipakai untuk membuktikan akunmu. Azaelve tidak menyimpan email atau nama aslimu; kamu tetap memilih username samaran.</p>
 <div class="orline">atau dengan username samaran</div>`;
 }
 async function adminClaimRole(env,claim){
@@ -220,10 +223,10 @@ async function oauthCallback(env,provider,url,req,user){
   const body=new URLSearchParams({client_id:env[o.idEnv],client_secret:env[o.secretEnv],code,
     redirect_uri:`${url.origin}/auth/${provider}/callback`,grant_type:"authorization_code"});
   if(provider==="google")body.set("code_verifier",verifier||"");
-  const tokenRes=await fetch(o.tokenUrl,{method:"POST",headers:{accept:"application/json","content-type":"application/x-www-form-urlencoded","user-agent":"Zlapors"},body});
+  const tokenRes=await fetch(o.tokenUrl,{method:"POST",headers:{accept:"application/json","content-type":"application/x-www-form-urlencoded","user-agent":"Azaelve"},body});
   const token=await tokenRes.json().catch(()=>({}));
   if(!tokenRes.ok||!token.access_token)return fail("Kode login ditolak penyedia. Ulangi dari halaman masuk.");
-  const userRes=await fetch(o.userUrl,{headers:{authorization:`Bearer ${token.access_token}`,accept:"application/json","user-agent":"Zlapors"}});
+  const userRes=await fetch(o.userUrl,{headers:{authorization:`Bearer ${token.access_token}`,accept:"application/json","user-agent":"Azaelve"}});
   const profile=await userRes.json().catch(()=>({}));
   const providerId=provider==="google"?profile.sub:profile.id;
   if(!userRes.ok||!providerId)return fail("Profil penyedia tidak bisa dibaca. Ulangi dari halaman masuk.");
@@ -232,7 +235,7 @@ async function oauthCallback(env,provider,url,req,user){
   // Hubungkan ke akun yang sedang login
   if(link==="1"&&user){
     const taken=await env.DB.prepare("SELECT user_id FROM oauth_accounts WHERE provider=? AND provider_id_hash=?").bind(provider,idHash).first();
-    if(taken&&taken.user_id!==user.id)return fail(`Akun ${o.label} ini sudah terhubung ke akun Zlapors lain.`);
+    if(taken&&taken.user_id!==user.id)return fail(`Akun ${o.label} ini sudah terhubung ke akun Azaelve lain.`);
     await env.DB.prepare("INSERT OR IGNORE INTO oauth_accounts(provider,provider_id_hash,user_id,created_at) VALUES(?,?,?,?)")
       .bind(provider,idHash,user.id,now()).run();
     return redirect("/dashboard",clear);
@@ -259,7 +262,7 @@ async function oauthFinishPage(env,req,user,error=""){
   const o=OAUTH[row.provider];
   const content=`<h1>Pilih username samaran</h1><div class="subtitle">Langkah terakhir login ${o.label}</div>
 ${error?`<div class="error">${esc(error)}</div>`:""}
-<div class="notice">Akun ${o.label} kamu terverifikasi. Zlapors tidak menyimpan email atau nama aslimu.
+<div class="notice">Akun ${o.label} kamu terverifikasi. Azaelve tidak menyimpan email atau nama aslimu.
 Pilih username samaran untuk tampil publik — boleh berbeda dari nama akun ${o.label} kamu.</div>
 <form method="post" action="/auth/selesai">
 <div class="field"><label>Username samaran</label><input type="text" name="username" pattern="[A-Za-z0-9_]{3,30}" required value="${esc(row.suggested||"")}" autocomplete="username"></div>
@@ -282,11 +285,11 @@ Setelah berhasil, kode pemulihan lama tidak berlaku dan kamu menerima kode baru.
 <p class="meta">Tanpa kode pemulihan, akun pseudonim tidak bisa dipulihkan — itu konsekuensi tidak adanya email.</p>`;
   return html(layout({title:"Lupa kata sandi",user,content}),error?400:200);
 }
-function layout({title,user,content,sidebarExtra="",desc="Zlapors — artikel publik pseudonim yang mengutamakan privasi penulis dan mudah dicari pembaca."}){
+function layout({title,user,content,sidebarExtra="",desc="Azaelve — artikel publik pseudonim yang mengutamakan privasi penulis dan mudah dicari pembaca."}){
   const auth=user?`<a href="/dashboard">${esc(user.username)}</a> · <a href="/tulis">Tulis artikel</a> · <form class="inline" method="post" action="/keluar"><input type="hidden" name="csrf" value="${esc(user.csrf)}"><button class="linkbtn">Keluar</button></form>`
     :`<a href="/masuk">Masuk</a> · <a href="/daftar">Buat akun</a>`;
   return `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${esc(title)} — Zlapors</title><meta name="description" content="${esc(desc)}">
+<title>${esc(title)} — Azaelve</title><meta name="description" content="${esc(desc)}">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='white'/%3E%3Ctext x='50' y='72' font-size='72' text-anchor='middle' font-family='Georgia'%3EZ%3C/text%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f6f6;--surface:#fff;--surface-2:#f8f9fa;--surface-3:#eaecf0;--text:#202122;--muted:#54595d;--border:#a2a9b1;--border-light:#eaecf0;--link:#3366cc;--link-visited:#795cb2;--accent:#3366cc;--accent-dark:#2a4b8d;--accent-hover:#447ff5;--notice-bg:#eaf3ff;--notice-border:#a7d7f9;--warn-bg:#fef6e7;--warn-border:#fc3;--error-bg:#fee7e6;--error-border:#d33;--shadow:0 1px 2px rgba(0,0,0,.06)}
@@ -455,7 +458,7 @@ iframe{max-width:100%}
   .footer{padding:16px 18px 24px}
 }
 </style></head><body>
-<header class="topbar"><div class="brand"><a class="logo" href="/">Zlapors</a><div class="tagline">Artikel publik, penulis pseudonim</div></div>
+<header class="topbar"><div class="brand"><a class="logo" href="/">Azaelve</a><div class="tagline">Artikel publik, penulis pseudonim</div></div>
 <form class="searchbox" action="/cari" method="get" role="search"><input name="q" placeholder="Cari artikel, tag, hub, penulis…" aria-label="Cari"><button>Cari</button></form>
 <nav class="personal">${auth}</nav></header>
 <nav class="mobilenav" aria-label="Navigasi"><a href="/">Utama</a><a href="/terbaru">Terbaru</a><a href="/populer">Populer</a><a href="/acak">Acak</a><a href="/hubs">Hubs</a><a href="/chat">Chat</a><a href="/dashboard">Dashboard</a><a href="/privasi">Privasi</a></nav>
@@ -464,10 +467,10 @@ iframe{max-width:100%}
 <h3>Navigasi</h3><ul><li><a href="/">Halaman Utama</a></li><li><a href="/terbaru">Artikel terbaru</a></li><li><a href="/populer">Artikel populer</a></li><li><a href="/acak">Artikel acak</a></li><li><a href="/hubs">Hubs</a></li><li><a href="/chat">Chat publik</a></li></ul>
 <h3>Kategori</h3><ul>${CATEGORIES.map(c=>`<li><a href="/kategori/${slugify(c)}">${esc(c)}</a></li>`).join("")}</ul>
 <h3>Penulis</h3><ul><li><a href="/daftar">Buat akun samaran</a></li><li><a href="/dashboard">Dashboard</a></li><li><a href="/bookmark">Bookmark saya</a></li><li><a href="/mengikuti">Penulis diikuti</a></li></ul>
-<h3>Tentang</h3><ul><li><a href="/privasi">Privasi</a></li><li><a href="/artikel/selamat-datang-di-zlapors">Tentang Zlapors</a></li></ul>
+<h3>Tentang</h3><ul><li><a href="/privasi">Privasi</a></li><li><a href="/artikel/selamat-datang-di-azaelve">Tentang Azaelve</a></li></ul>
 ${sidebarExtra}</nav>
 <main class="main">${content}</main></div>
-<footer class="footer">Zlapors di azaelve.cv — tanpa email wajib, tanpa iklan, tanpa pelacak analitik. Isi artikel adalah tanggung jawab penulisnya. <a href="/privasi">Kebijakan privasi</a></footer>
+<footer class="footer">Azaelve di azaelve.cv — tanpa email wajib, tanpa iklan, tanpa pelacak analitik. Isi artikel adalah tanggung jawab penulisnya. <a href="/privasi">Kebijakan privasi</a></footer>
 </body></html>`;
 }
 function html(body,status=200,headers={}){return new Response(body,{status,headers:{"content-type":"text/html; charset=utf-8","x-content-type-options":"nosniff","referrer-policy":"no-referrer","x-frame-options":"DENY","content-security-policy":"default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'self'; form-action 'self'",...headers}});}
@@ -491,9 +494,9 @@ async function homePage(env,user){
   const popular=(await env.DB.prepare(`${articleSelect} WHERE a.status='published' ORDER BY a.views DESC,a.created_at DESC LIMIT 8`).all()).results;
   const hubs=(await env.DB.prepare("SELECT h.*,(SELECT COUNT(*) FROM articles a WHERE a.hub_slug=h.slug AND a.status='published') n FROM hubs h ORDER BY n DESC,h.name LIMIT 12").all()).results;
   const stats=await env.DB.prepare("SELECT (SELECT COUNT(*) FROM articles WHERE status='published') articles,(SELECT COUNT(*) FROM users WHERE role!='system') authors,(SELECT COUNT(*) FROM hubs) hubs").first();
-  const content=`<h1>Zlapors</h1><div class="subtitle">Ensiklopedia artikel publik dari penulis pseudonim</div>
-<p class="lead"><strong>Zlapors</strong> adalah website artikel publik yang mengutamakan privasi penulis. Penulis memakai nama samaran, email tidak diminta, dan pembaca dapat mencari artikel berdasarkan kata kunci, kategori, tag, hub, atau penulis tanpa membuat akun.</p>
-<div class="notice">Saat ini ada <strong>${stats.articles}</strong> artikel dari <strong>${stats.authors}</strong> penulis samaran dalam <strong>${stats.hubs}</strong> hub. <a href="/daftar">Buat akun samaran</a> untuk mulai menulis, atau <a href="/artikel/privasi-penulis-di-zlapors-yang-dilindungi-dan-batasnya">baca cara privasi bekerja</a>.</div>
+  const content=`<h1>Azaelve</h1><div class="subtitle">Ensiklopedia artikel publik dari penulis pseudonim</div>
+<p class="lead"><strong>Azaelve</strong> adalah website artikel publik yang mengutamakan privasi penulis. Penulis memakai nama samaran, email tidak diminta, dan pembaca dapat mencari artikel berdasarkan kata kunci, kategori, tag, hub, atau penulis tanpa membuat akun.</p>
+<div class="notice">Saat ini ada <strong>${stats.articles}</strong> artikel dari <strong>${stats.authors}</strong> penulis samaran dalam <strong>${stats.hubs}</strong> hub. <a href="/daftar">Buat akun samaran</a> untuk mulai menulis, atau <a href="/artikel/privasi-penulis-di-azaelve-yang-dilindungi-dan-batasnya">baca cara privasi bekerja</a>.</div>
 <h2>Artikel terbaru</h2>${articleList(latest)}
 <h2>Hubs</h2><div class="hubgrid">${hubs.map(h=>`<div class="hubcard"><a class="hubname" href="/hub/${esc(h.slug)}">${esc(h.name)}</a><div class="hubcount">${h.n} artikel</div><p>${esc(h.description)}</p></div>`).join("")}</div>`;
   const side=`<h3>Artikel populer</h3><ol class="rank">${popular.map(a=>`<li><a href="/artikel/${esc(a.slug)}">${esc(a.title)}</a></li>`).join("")}</ol>`;
@@ -539,7 +542,7 @@ ${user.id===a.author_id?`<a class="btnlink" href="/tulis/${a.id}">Sunting artike
 <details><summary>Laporkan artikel ini</summary><form method="post" action="/lapor/${a.id}"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
 <div class="field"><label>Alasan laporan</label><input type="text" name="reason" maxlength="300" required></div><button class="plain">Kirim laporan</button></form></details>`
   :`<p class="meta"><a href="/masuk">Masuk</a> untuk bookmark, mengikuti penulis, atau melaporkan artikel.</p>`;
-  const content=`<h1>${esc(a.title)}</h1><div class="subtitle">Dari Zlapors, artikel publik pseudonim</div>
+  const content=`<h1>${esc(a.title)}</h1><div class="subtitle">Dari Azaelve, artikel publik pseudonim</div>
 ${infobox}<p>${esc(excerpt(a.body,420))}</p>${a.format==="html"?"":toc(a.body)}<div id="isi">${a.format==="html"?sandboxFrame(a.body,a.title):md(a.body)}</div>
 ${actions}
 ${related.length?`<h2>Lihat pula</h2><ul>${related.map(r=>`<li><a href="/artikel/${esc(r.slug)}">${esc(r.title)}</a></li>`).join("")}</ul>`:""}
@@ -692,7 +695,7 @@ export default {
         if(path==="/terbaru"){const r=(await env.DB.prepare(`${articleSelect} WHERE a.status='published' ORDER BY a.created_at DESC LIMIT 50`).all()).results;return listPage(env,user,"Artikel terbaru","50 artikel publik terakhir",r);}
         if(path==="/populer"){const r=(await env.DB.prepare(`${articleSelect} WHERE a.status='published' ORDER BY a.views DESC LIMIT 50`).all()).results;return listPage(env,user,"Artikel populer","Paling banyak dibaca",r);}
         if(path==="/acak"){const a=await env.DB.prepare("SELECT slug FROM articles WHERE status='published' ORDER BY RANDOM() LIMIT 1").first();return redirect(a?`/artikel/${a.slug}`:"/");}
-        if(path.startsWith("/artikel/"))return articlePage(env,user,decodeURIComponent(path.slice(9)));
+        if(path.startsWith("/artikel/")){const slug=decodeURIComponent(path.slice(9));if(slug.includes("zlapors"))return redirect(`/artikel/${slug.replaceAll("zlapors","azaelve")}`);return articlePage(env,user,slug);}
         if(path.startsWith("/kategori/")){const slug=decodeURIComponent(path.slice(10));const cat=CATEGORIES.find(c=>slugify(c)===slug)||slug;
           const r=(await env.DB.prepare(`${articleSelect} WHERE a.status='published' AND a.category=? ORDER BY a.created_at DESC LIMIT 50`).bind(cat).all()).results;
           return listPage(env,user,`Kategori: ${cat}`,`Artikel dalam kategori ${cat}`,r);}
@@ -723,7 +726,7 @@ export default {
           return html(layout({title:"Penulis diikuti",user,content:`<h1>Penulis diikuti</h1><div class="subtitle">${authors.length} penulis</div>
           <ul>${authors.map(a=>`<li><a href="/penulis/${esc(a.username)}">${esc(a.username)}</a> — ${esc(a.bio||"")}</li>`).join("")||"<li>Belum mengikuti siapa pun.</li>"}</ul>
           <h2>Artikel terbaru dari mereka</h2>${articleList(r)}`}));}
-        if(path==="/privasi")return html(layout({title:"Privasi",user,content:`<h1>Kebijakan privasi Zlapors</h1><div class="subtitle">Ditulis apa adanya, termasuk batasnya</div>
+        if(path==="/privasi")return html(layout({title:"Privasi",user,content:`<h1>Kebijakan privasi Azaelve</h1><div class="subtitle">Ditulis apa adanya, termasuk batasnya</div>
 <h2>Data yang dikumpulkan</h2><ul><li>Username samaran, hash kata sandi (PBKDF2), hash kode pemulihan, bio yang kamu tulis.</li>
 <li>Artikel, draf, bookmark, follow, dan laporan yang kamu buat.</li><li>Sesi login (hash token) agar kamu tetap masuk.</li><li>Bila kamu menghubungkan Google/GitHub: hash ID akun penyedia saja, tanpa email dan tanpa nama asli.</li></ul>
 <h2>Data yang tidak dikumpulkan aplikasi</h2><ul><li>Nama asli, email, nomor telepon — tidak diminta.</li>
@@ -732,7 +735,7 @@ export default {
 <h2>Hak penulis</h2><p>Kamu dapat mengekspor datamu dari dashboard, menghapus artikel, dan menghapus akun beserta datanya secara permanen.</p>`}));
         if(path==="/ekspor"){if(!user)return redirect("/masuk");
           const articles=(await env.DB.prepare("SELECT slug,title,body,category,tags,hub_slug,anonymous,status,created_at,updated_at FROM articles WHERE author_id=?").bind(user.id).all()).results;
-          return new Response(JSON.stringify({username:user.username,bio:user.bio,articles},null,2),{headers:{"content-type":"application/json","content-disposition":"attachment; filename=zlapors-ekspor.json"}});}
+          return new Response(JSON.stringify({username:user.username,bio:user.bio,articles},null,2),{headers:{"content-type":"application/json","content-disposition":"attachment; filename=azaelve-ekspor.json"}});}
         if(path==="/api/cari"){const q=(url.searchParams.get("q")||"").slice(0,120);const like=`%${q}%`;
           const r=q?(await env.DB.prepare("SELECT slug,title,category,tags,views,created_at FROM articles WHERE status='published' AND (title LIKE ? OR body LIKE ? OR tags LIKE ?) ORDER BY views DESC LIMIT 50").bind(like,like,like).all()).results:[];
           return Response.json({q,results:r});}

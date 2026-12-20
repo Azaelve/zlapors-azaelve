@@ -1,4 +1,4 @@
-# Zlapors
+# Azaelve
 
 Platform artikel publik pseudonim yang mengutamakan privasi penulis dan mudah dicari pembaca.
 Live: https://azaelve.cv
@@ -24,7 +24,7 @@ hanya tidak ditampilkan ke publik.
 Cloudflare Worker (`src/worker.js`) + D1 (binding `DB`). Skema dibuat otomatis
 saat request pertama; lihat juga `migrations/0001_init.sql`.
 
-Deploy: buat D1 `zlapors`, pasang binding DB dan variabel `ADMIN_CLAIM_HASH`
+Deploy: buat D1 (instalasi live saat ini memakai D1/Worker internal bernama lama `zlapors` agar data tidak hilang), pasang binding DB dan variabel `ADMIN_CLAIM_HASH`
 (SHA-256 base64url dari kode klaim admin), lalu arahkan custom domain ke Worker.
 
 ## Chat, profil, dan artikel interaktif
