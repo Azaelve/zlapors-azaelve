@@ -1,0 +1,12 @@
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT UNIQUE NOT NULL,pass_hash TEXT NOT NULL,salt TEXT NOT NULL,recovery_hash TEXT,bio TEXT DEFAULT '',role TEXT DEFAULT 'author',banned INTEGER DEFAULT 0,created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL,csrf TEXT NOT NULL,expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS articles(id INTEGER PRIMARY KEY,slug TEXT UNIQUE NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,category TEXT NOT NULL,tags TEXT DEFAULT '',hub_slug TEXT DEFAULT '',author_id INTEGER NOT NULL,anonymous INTEGER DEFAULT 0,status TEXT DEFAULT 'published',views INTEGER DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS hubs(slug TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT DEFAULT '',owner_id INTEGER,created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS bookmarks(user_id INTEGER NOT NULL,article_id INTEGER NOT NULL,PRIMARY KEY(user_id,article_id));
+CREATE TABLE IF NOT EXISTS follows(user_id INTEGER NOT NULL,author_id INTEGER NOT NULL,PRIMARY KEY(user_id,author_id));
+CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,article_id INTEGER NOT NULL,reporter_id INTEGER,reason TEXT NOT NULL,status TEXT DEFAULT 'open',created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS attempts(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,window_start INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_articles_status ON articles(status,created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_articles_cat ON articles(category,status);
+CREATE INDEX IF NOT EXISTS idx_articles_author ON articles(author_id,status);
+CREATE INDEX IF NOT EXISTS idx_articles_hub ON articles(hub_slug,status);

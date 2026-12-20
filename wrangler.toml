@@ -1,0 +1,9 @@
+name = "zlapors"
+main = "src/worker.js"
+compatibility_date = "2026-12-20"
+workers_dev = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "zlapors"
+# database_id diisi saat deploy
