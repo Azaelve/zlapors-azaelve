@@ -7,6 +7,13 @@ Live: https://azaelve.cv
 
 Tema simple seperti Wikipedia: putih bersih, fokus teks, sidebar, infobox, daftar isi, link biru, minim dekorasi.
 
+## Catatan perubahan nama (21 Desember 2026)
+- Nama awal platform dan repo: **zlapors**.
+- Nama website yang tampil ke publik kemudian diganti menjadi **Azaelve** di https://azaelve.cv.
+- Nama repo GitHub diganti menjadi **zlapors-azaelve**.
+- Penulisan **zlapors/azaelve** artinya **zlapors atau azaelve** — dua nama untuk platform yang sama, bukan dua platform berbeda.
+- Nama internal Worker/D1 lama tetap dipertahankan agar data tidak hilang; nama internal itu tidak tampil ke pengunjung.
+
 ## Fitur
 - Artikel publik, kategori, tag, hub topik, pencarian kata kunci
 - Akun username samaran tanpa email; kode pemulihan ditampilkan sekali
