@@ -1,0 +1,70 @@
+<h2>Demo Three.js di Azaelve</h2>
+<p>Scene 3D ini berjalan di dalam sandbox artikel Azaelve. Satu-satunya script eksternal yang dimuat adalah Three.js 0.160.0 dari cdnjs dengan SRI; artikel tidak bisa mengakses akun pembaca dan tidak bisa mengirim data ke jaringan. Panduan lengkapnya: <a href="https://azaelve.cv/artikel/panduan-threejs-di-azaelve" target="_blank" rel="noopener noreferrer">Panduan Three.js di Azaelve</a>.</p>
+<div id="app" style="height:380px;border:1px solid #a2a9b1"></div>
+<p id="status">Memuat Three.js…</p>
+<button id="toggle" type="button">Jeda putaran</button>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.min.js" integrity="sha384-qOkzR5Ke/XkQxuGVJ9hpFEpDlcoLtWwVYhnJf06cLIZa2vaIptSqaubivErzmD5O" crossorigin="anonymous"></script>
+<script>
+(function(){
+  var status=document.getElementById('status');
+  var button=document.getElementById('toggle');
+  if(!window.THREE){status.textContent='Three.js gagal dimuat. Periksa koneksi lalu muat ulang halaman.';button.disabled=true;return;}
+  var app=document.getElementById('app');
+  var renderer;
+  try{renderer=new THREE.WebGLRenderer({antialias:true});}
+  catch(e){status.textContent='WebGL tidak tersedia di perangkat ini, jadi scene 3D tidak dapat ditampilkan.';button.disabled=true;return;}
+  function size(){return {w:Math.max(app.clientWidth,280),h:380};}
+  var s=size();
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));
+  renderer.setSize(s.w,s.h);
+  app.appendChild(renderer.domElement);
+  var scene=new THREE.Scene();
+  scene.background=new THREE.Color(0x101418);
+  var camera=new THREE.PerspectiveCamera(60,s.w/s.h,0.1,100);
+  camera.position.set(0,1.4,6.2);
+  camera.lookAt(0,0,0);
+  var group=new THREE.Group();
+  var cube=new THREE.Mesh(
+    new THREE.BoxGeometry(1.7,1.7,1.7),
+    new THREE.MeshStandardMaterial({color:0xb91c1c,roughness:0.32,metalness:0.15})
+  );
+  var ring=new THREE.Mesh(
+    new THREE.TorusGeometry(2.15,0.07,16,90),
+    new THREE.MeshStandardMaterial({color:0xd4af37,roughness:0.25,metalness:0.65})
+  );
+  ring.rotation.x=Math.PI/2.6;
+  group.add(cube);
+  group.add(ring);
+  scene.add(group);
+  scene.add(new THREE.AmbientLight(0xffffff,0.75));
+  var key=new THREE.DirectionalLight(0xffffff,2.2);
+  key.position.set(3,5,4);
+  scene.add(key);
+  var fill=new THREE.PointLight(0x7dd3fc,18,20);
+  fill.position.set(-4,2,3);
+  scene.add(fill);
+  var reduce=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var paused=reduce;
+  function syncButton(){button.textContent=paused?'Putar lagi':'Jeda putaran';}
+  syncButton();
+  button.addEventListener('click',function(){paused=!paused;syncButton();});
+  status.textContent='Three.js '+THREE.REVISION+' berjalan. Kubus merah dan cincin emas dibuat prosedural, tanpa aset luar.';
+  window.addEventListener('resize',function(){
+    var n=size();
+    camera.aspect=n.w/n.h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(n.w,n.h);
+  });
+  function frame(){
+    if(!document.hidden&&!paused){
+      cube.rotation.x+=0.009;
+      cube.rotation.y+=0.013;
+      ring.rotation.z+=0.006;
+      group.position.y=Math.sin(Date.now()/900)*0.12;
+    }
+    renderer.render(scene,camera);
+    requestAnimationFrame(frame);
+  }
+  frame();
+})();
+</script>

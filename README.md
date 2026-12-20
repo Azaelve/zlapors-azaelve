@@ -88,3 +88,14 @@ samaran tetap berjalan normal.
   `img-src https:` tanpa data:/blob:, plus object/frame/worker/manifest none.
 - Gambar Markdown `![alt](https://...)` kini dirender sebagai gambar lazy-load
   dengan `referrerpolicy="no-referrer"`.
+
+## Three.js di artikel (21 Desember 2026)
+- Artikel HTML mendukung **Three.js 0.160.0** dari satu CDN resmi exact-URL
+  cdnjs dengan SRI; itu satu-satunya script eksternal yang diizinkan.
+- Keamanan tetap ketat: iframe sandbox tanpa `allow-same-origin`, CSP
+  `script-src` hanya inline + file Three.js tersebut, `connect-src 'none'`
+  (fetch/XHR/WebSocket/sendBeacon ditolak server dan diblokir browser),
+  import module jaringan dan CDN/library lain ditolak saat menerbitkan.
+- Artikel live: [Panduan Three.js](https://azaelve.cv/artikel/panduan-threejs-di-azaelve)
+  dan [Demo Three.js](https://azaelve.cv/artikel/demo-threejs-azaelve).
+  Sumber: `docs/panduan-threejs.md`, `docs/demo-threejs.html`.
