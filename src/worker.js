@@ -15,13 +15,88 @@ async function hashPass(pass,salt){
 }
 const randToken=(n=32)=>b64u(crypto.getRandomValues(new Uint8Array(n)));
 function timingEq(a,b){a=String(a);b=String(b);if(a.length!==b.length)return false;let x=0;for(let i=0;i<a.length;i++)x|=a.charCodeAt(i)^b.charCodeAt(i);return x===0;}
+function safeImageUrl(raw){
+  try{
+    const u=new URL(String(raw||"").trim());
+    if(u.protocol!=="https:"||u.username||u.password)return null;
+    const host=u.hostname.toLowerCase();
+    if(!host||host==="localhost"||host.endsWith(".local")||host.endsWith(".internal"))return null;
+    if(/^\d{1,3}(\.\d{1,3}){3}$/.test(host)||host.includes(":"))return null;
+    if(String(raw).length>1000)return null;
+    return u.href;
+  }catch{return null;}
+}
+function validateArticle(body,format){
+  const text=String(body||"");
+  // Contoh sintaks di blok kode Markdown bukan konten aktif; abaikan saat memindai pola.
+  const scan=format==="markdown"
+    ? text.replace(/```[\s\S]*?(?:```|$)/g," ").replace(/`[^`\n]*`/g," ")
+    : text;
+  const reject=msg=>msg;
+  if(/(?:src|href|action|formaction|poster|background)\s*=\s*["']?\s*(?:javascript|vbscript|data|blob|file):/i.test(scan))
+    return reject("Tautan atau sumber data:/javascript:/blob:/file: dilarang. Gambar wajib berupa link image https://.");
+  if(/url\(\s*["']?\s*(?:data|blob|file|javascript):/i.test(scan))
+    return reject("CSS url() hanya boleh memakai link https://, bukan data:/blob:/file:.");
+  if(/!\[[^\]]*\]\(\s*(?!https:\/\/)[^\s)]+/i.test(scan))
+    return reject("Gambar Markdown wajib berupa link image https:// langsung, misalnya ![teks alternatif](https://contoh.com/gambar.jpg).");
+  const mdImages=[...scan.matchAll(/!\[([^\]]*)\]\((https:\/\/[^\s)]+)\)/gi)];
+  if(mdImages.length>20)return reject("Maksimal 20 gambar per artikel.");
+  for(const m of mdImages){
+    if(!m[1].trim())return reject("Setiap gambar wajib memiliki teks alternatif yang menjelaskan isi gambar.");
+    if(!safeImageUrl(m[2]))return reject("Link image tidak valid. Gunakan alamat https:// publik langsung ke file gambar, tanpa username/password dan bukan alamat lokal/IP.");
+  }
+  const links=[...scan.matchAll(/https?:\/\/[^\s<>"')]+/gi)];
+  if(links.length>100)return reject("Maksimal 100 tautan per artikel untuk mencegah spam.");
+  if(/(?:href\s*=\s*["'][^"']*|\]\()\s*https?:\/\/[^\s<>"')]*\.(?:exe|msi|bat|cmd|scr|ps1|vbs|apk|jar)(?:[?#][^\s<>"')]*)?(?:["')\s]|$)/i.test(scan))
+    return reject("Tautan unduhan file executable dilarang di artikel publik.");
+  if(format==="html"){
+    if(/<\s*(?:iframe|object|embed|form|base|frame|frameset|applet)\b/i.test(scan))
+      return reject("Elemen iframe/object/embed/form/base dilarang di artikel HTML.");
+    if(/<\s*meta\b[^>]*http-equiv\s*=\s*["']?\s*refresh/i.test(scan))
+      return reject("Meta refresh/redirect otomatis dilarang di artikel HTML.");
+    if(/\son[a-z]+\s*=/i.test(scan))
+      return reject("Event handler HTML seperti onclick/onerror dilarang. Gunakan addEventListener di dalam script sandbox.");
+    if(/<\s*input\b[^>]*type\s*=\s*["']?\s*password/i.test(scan))
+      return reject("Input kata sandi dilarang di artikel. Artikel tidak boleh meminta kata sandi, OTP, atau data pribadi.");
+    const imgs=[...scan.matchAll(/<\s*img\b[^>]*>/gi)];
+    if(imgs.length>20)return reject("Maksimal 20 gambar per artikel.");
+    for(const tag of imgs){
+      const src=tag[0].match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+      const alt=tag[0].match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      if(!src||!safeImageUrl(src[1]||src[2]||src[3]))
+        return reject("Gambar HTML wajib memakai src link image https:// publik langsung, bukan data:/http:/file lokal.");
+      if(!alt||!(alt[1]||alt[2]||"").trim())
+        return reject("Setiap gambar HTML wajib memiliki atribut alt yang menjelaskan isi gambar.");
+      const srcset=tag[0].match(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      if(srcset){
+        for(const part of (srcset[1]||srcset[2]||"").split(",")){
+          const candidate=part.trim().split(/\s+/)[0];
+          if(candidate&&!safeImageUrl(candidate))return reject("Semua alamat srcset gambar wajib berupa link https:// publik.");
+        }
+      }
+    }
+    if(/<\s*(?:audio|video|source|track)\b[^>]*\bsrc\s*=\s*["']?\s*(?!https:\/\/)/i.test(scan))
+      return reject("Media audio/video hanya boleh memakai link https:// publik.");
+    if(/<\s*link\b[^>]*\bhref\s*=\s*["']?\s*(?!https:\/\/)/i.test(scan))
+      return reject("Sumber eksternal HTML hanya boleh memakai link https:// publik.");
+  }
+  return "";
+}
 function md(src){
   const lines=String(src||"").split(/\r?\n/);let out="",inList=false,inCode=false,code="";
-  const inline=s=>esc(s)
-    .replace(/`([^`]+)`/g,"<code>$1</code>")
+  const inline=s=>{
+    const codes=[];
+    let t=esc(s).replace(/`([^`]+)`/g,(m,c)=>{codes.push(c);return "\u0000"+(codes.length-1)+"\u0000";});
+    t=t
     .replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*\n]+)\*/g,"$1<em>$2</em>")
+    .replace(/!\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g,(m,alt,src)=>{
+      const safe=safeImageUrl(src.replace(/&amp;/g,"&"));
+      return safe?`<img src="${esc(safe)}" alt="${alt}" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="max-width:100%;height:auto">`:m;
+    })
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" rel="nofollow noopener noreferrer" target="_blank">$1</a>');
+    return t.replace(/\u0000(\d+)\u0000/g,(m,i)=>"<code>"+codes[+i]+"</code>");
+  };
   for(const line of lines){
     if(line.trim().startsWith("```")){ if(inCode){out+=`<pre><code>${esc(code)}</code></pre>`;code="";inCode=false;}else inCode=true; continue; }
     if(inCode){code+=line+"\n";continue;}
@@ -45,8 +120,9 @@ function toc(src){
 function sandboxFrame(code,title){
   // Artikel HTML/CSS/JS dijalankan di iframe sandbox TANPA allow-same-origin:
   // origin-nya opaque, tidak bisa membaca cookie/sesi/DOM halaman induk.
-  // CSP di dalam frame melarang jaringan keluar kecuali gambar https/data.
-  const doc=`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: data:; font-src https: data:; media-src https: data:; connect-src 'none'; form-action 'none'; base-uri 'none'"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:sans-serif;margin:16px;color:#202122}</style></head><body>${code}</body></html>`;
+  // CSP di dalam frame melarang jaringan keluar kecuali gambar/font/media https.
+  // data:/blob: sengaja tidak diizinkan: gambar wajib link image https publik.
+  const doc=`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https:; font-src https:; media-src https:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'none'"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:sans-serif;margin:16px;color:#202122}img{max-width:100%;height:auto}</style></head><body>${code}</body></html>`;
   return `<iframe title="${esc(title)}" sandbox="allow-scripts" referrerpolicy="no-referrer" loading="lazy" style="width:100%;height:520px;border:1px solid #a2a9b1;background:#fff" srcdoc="${esc(doc)}"></iframe>
   <p class="meta">Konten interaktif di atas berjalan dalam sandbox terisolasi: tidak dapat mengakses akun, cookie, atau sesi pembaca, dan tidak dapat mengirim data ke jaringan.</p>`;
 }
@@ -90,6 +166,17 @@ async function ensureDB(env){
       ["panduan","Panduan","Tutorial langkah demi langkah yang mudah dicari."],
       ["opini","Opini","Gagasan dan sudut pandang penulis."]];
       for(const h of hubs) await env.DB.prepare("INSERT OR IGNORE INTO hubs(slug,name,description,created_at) VALUES(?,?,?,?)").bind(h[0],h[1],h[2],now()).run();
+    }
+
+    await env.DB.prepare("INSERT OR IGNORE INTO users(id,username,pass_hash,salt,bio,role,created_at) VALUES(1,'azaelve',?,?,'Akun sistem Azaelve.','system',?)")
+      .bind(randToken(24),randToken(16),now()).run();
+    const ruleSeeds=[
+      ["aturan-artikel-azaelve","Aturan artikel Azaelve","Panduan","aturan,rules,keamanan,gambar,link-image","panduan","Aturan ini dibuat agar Azaelve tetap aman untuk pembaca, penulis, dan website itu sendiri. Artikel yang melanggar dapat disembunyikan, diturunkan menjadi draf, atau dihapus. Akun yang berulang kali melanggar dapat diblokir. Moderator dapat bertindak tanpa pemberitahuan bila risikonya mendesak, misalnya phishing, malware, atau penyebaran data pribadi.\n\n## Aturan gambar: hanya link image HTTPS\n\n- Setiap gambar **wajib berupa link image**, yaitu alamat langsung ke file gambar yang diawali `https://`. Azaelve tidak menerima unggahan gambar langsung ke server artikel.\n- Di Markdown gunakan `![teks alternatif](https://contoh.com/gambar.jpg)`. Teks alternatif wajib diisi dan menjelaskan isi gambar.\n- Di HTML gunakan `<img src=\"https://contoh.com/gambar.jpg\" alt=\"Penjelasan gambar\">`.\n- Dilarang memakai `data:` URI, `blob:`, `file:`, alamat `http://` tanpa enkripsi, alamat lokal/privat, alamat dengan username/password, dan gambar yang disamarkan sebagai file lain.\n- Maksimal 20 gambar per artikel. Gunakan gambar seperlunya, kompres sebelum diunggah ke layanan gambar, dan jangan memakai gambar raksasa yang membuat halaman berat.\n- Hanya unggah gambar yang kamu buat sendiri, berlisensi bebas, atau kamu punya izin memakainya. Tulis kredit dan lisensi bila diwajibkan pemilik gambar.\n- Jangan mengunggah gambar berisi KTP, kartu keluarga, paspor, tiket, kode QR pribadi, kata sandi, token, alamat rumah, plat kendaraan orang lain, tangkapan layar percakapan pribadi, atau metadata lokasi. Hapus EXIF/GPS sebelum mengunggah.\n- Gambar dari host luar dapat mencatat alamat IP pembaca di server host tersebut. Azaelve mengirim gambar dengan `referrerpolicy=\"no-referrer\"` dan lazy loading, tetapi penulis tetap wajib memilih host yang tepercaya dan tidak memakai piksel pelacak.\n- Dilarang gambar berkedip berbahaya, gambar menipu seperti tombol unduh palsu, captcha palsu, peringatan virus palsu, dan gambar yang meniru tampilan login.\n\nPanduan membuat link image ada di artikel [Cara membuat link image dengan website publik](https://azaelve.cv/artikel/cara-membuat-link-image-dengan-website-publik).\n\n## Dilarang mencuri data dan menipu pembaca\n\n- Dilarang phishing: halaman, formulir, tombol, atau tautan yang meniru Azaelve, Google, GitHub, bank, dompet digital, sekolah, kantor, atau layanan lain untuk meminta kata sandi, OTP, PIN, kode pemulihan, private key, atau data pembayaran.\n- Artikel HTML/JavaScript tidak boleh meminta kata sandi, OTP, token, cookie, atau data pribadi. Sandbox memang memblokir pengiriman jaringan, tetapi percobaan menipu tetap pelanggaran.\n- Dilarang script pencuri, keylogger, clipboard hijacking, cryptominer, fingerprinting agresif, pop-up paksa, redirect paksa, dan kode yang mencoba keluar dari sandbox.\n- Dilarang menyisipkan iframe, object, embed, form, base, meta refresh, event handler HTML seperti `onclick`, serta tautan `javascript:`, `vbscript:`, `data:`, `blob:`, dan `file:`.\n- Tautan unduhan file executable seperti `.exe`, `.msi`, `.bat`, `.cmd`, `.scr`, `.ps1`, `.apk`, dan `.jar` dilarang di artikel publik. Bila membahas keamanan, jelaskan konsepnya tanpa menyediakan malware atau payload siap pakai.\n- Dilarang tautan pemendek yang menyembunyikan tujuan berbahaya, tautan afiliasi tersembunyi, dan judul clickbait yang menjanjikan hadiah palsu.\n\n## Spam dan manipulasi\n\n- Dilarang spam artikel, chat, tag, hub, bookmark, follow, laporan palsu, dan pembuatan banyak akun untuk menghindari moderasi.\n- Satu artikel untuk satu topik. Jangan menyalin artikel yang sama berulang-ulang dengan judul berbeda.\n- Maksimal 100 tautan per artikel. Tautan harus relevan dengan isi, bukan daftar promosi.\n- Dilarang SEO spam, kata kunci berulang tanpa makna, teks tersembunyi, dan artikel hasil salin tempel massal.\n- Promosi produk/jasa harus jujur, relevan, dan tidak menyamar sebagai ulasan independen. Cantumkan hubungan afiliasi atau sponsor.\n\n## Privasi dan keselamatan orang\n\n- Dilarang doxxing: nama asli yang tidak publik, alamat, nomor telepon, email pribadi, lokasi real-time, jadwal, data keluarga, data kesehatan, dan dokumen identitas orang lain.\n- Dilarang pelecehan, ancaman, pemerasan, ajakan kekerasan, dan konten yang membahayakan anak. Konten seksual yang melibatkan anak dilarang mutlak dan akan ditindak paling serius.\n- Jangan menulis data pribadimu sendiri bila tidak perlu. Nama samaran tidak melindungi bila isi artikel mengungkap identitasmu.\n- Cerita pengalaman pribadi harus menghilangkan detail yang dapat mengidentifikasi orang lain, kecuali ada izin jelas.\n\n## Hak cipta dan kejujuran isi\n\n- Tulis dengan kata-katamu sendiri. Kutipan singkat boleh dengan atribusi dan tautan sumber.\n- Dilarang menyalin artikel, buku, lirik, kode, gambar, atau manga/anime bajakan secara utuh tanpa izin.\n- Cantumkan sumber untuk klaim penting, statistik, dan kutipan. Bedakan fakta, opini, rumor, dan fiksi.\n- Dilarang informasi palsu yang berbahaya, misalnya instruksi medis, keuangan, atau keamanan yang menyesatkan. Beri konteks dan batas keahlianmu.\n- Artikel yang dibuat atau dibantu AI tetap tanggung jawab penulis; periksa fakta, tautan, dan hak ciptanya sebelum terbit.\n\n## Keamanan teknis yang diterapkan Azaelve\n\n- Markdown di-escape sebelum dirender, sehingga HTML mentah di mode Markdown tidak dijalankan.\n- Gambar Markdown hanya dirender bila berupa link `https://` yang valid dan memiliki teks alternatif.\n- Artikel HTML/CSS/JavaScript berjalan di iframe sandbox tanpa akses cookie, sesi, DOM induk, formulir, dan jaringan keluar. CSP sandbox hanya mengizinkan gambar/font/media HTTPS.\n- Saat artikel diterbitkan, sistem menolak pola berbahaya yang terdeteksi, termasuk data URI, skema tautan berbahaya, form/iframe/embed, event handler, input kata sandi, gambar non-HTTPS, dan tautan executable.\n- Batas laju diterapkan untuk pendaftaran, login, pemulihan, posting, dan chat. CSRF, cookie HttpOnly/Secure/SameSite, hash kata sandi PBKDF2, dan header keamanan dipakai untuk melindungi akun.\n- Sistem otomatis bukan jaminan sempurna. Pembaca tetap harus waspada: periksa alamat situs sebelum login, jangan masukkan OTP/kata sandi dari tautan artikel, dan laporkan artikel mencurigakan.\n\n## Penegakan dan banding\n\n- Pelanggaran ringan: artikel disembunyikan atau diminta diperbaiki.\n- Phishing, malware, doxxing, spam massal, dan eksploitasi: artikel dihapus dan akun dapat diblokir permanen.\n- Bila artikelmu disembunyikan dan kamu merasa itu kekeliruan, perbaiki isi yang bermasalah lalu hubungi moderator melalui chat publik dengan menyebut judul artikel, tanpa membagikan data pribadi atau kode rahasia.\n- Aturan dapat diperbarui mengikuti risiko baru. Versi yang berlaku adalah versi terbaru di artikel ini.\n"],
+      ["cara-membuat-link-image-dengan-website-publik","Cara membuat link image dengan website publik","Panduan","gambar,link-image,imgbb,postimages,catbox,panduan","panduan","Di Azaelve setiap gambar harus berupa **link image**: alamat langsung `https://` ke file gambar. Kamu mengunggah gambar ke website image hosting publik, menyalin direct link-nya, lalu menempelkannya ke artikel. Cara ini membuat artikel ringan dan menghindari unggahan file berbahaya langsung ke Azaelve.\n\n## Apa itu direct link gambar\n\nDirect link membuka file gambarnya sendiri, biasanya berakhiran `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, atau `.avif`, misalnya:\n\n```text\nhttps://i.ibb.co/contoh/gambar.jpg\n```\n\nLink halaman galeri berbeda: link itu membuka halaman website berisi gambar, iklan, dan tombol lain. Link galeri **tidak** bisa dipakai sebagai gambar artikel. Bila layanan memberi beberapa pilihan, pilih yang bernama **Direct link**, **Direct URL**, **Hotlink**, atau **HTML full image**, lalu ambil alamat di dalam `src=\"...\"` bila bentuknya kode HTML.\n\nTes sederhana: buka link di tab penyamaran. Bila yang tampil hanya gambar di latar kosong, itu direct link. Bila tampil halaman website lengkap, itu bukan direct link.\n\n## Pilihan website publik\n\nKetentuan, batas ukuran, dan masa simpan layanan dapat berubah. Periksa halaman ketentuan layanan sebelum mengunggah gambar penting, dan simpan salinan asli gambar di perangkatmu.\n\n- **ImgBB** di [imgbb.com](https://imgbb.com): unggah tanpa akun atau dengan akun, memberi viewer link, direct link, HTML, dan BBCode. Cocok untuk kebutuhan umum. Pilih direct link, bukan viewer link.\n- **Postimages** di [postimages.org](https://postimages.org): unggah tanpa akun, memberi direct link dan hotlink untuk website/forum. Periksa pengaturan masa simpan dan metadata; akun dapat membantu mengelola gambar.\n- **Catbox** di [catbox.moe](https://catbox.moe): unggah file dan menerima link file langsung yang sederhana. Baca ketentuan penggunaannya, terutama untuk penggunaan komersial dan jenis konten yang dilarang.\n- **Wikimedia Commons** di [commons.wikimedia.org](https://commons.wikimedia.org): untuk gambar berlisensi bebas yang sudah ada. Buka halaman file, periksa lisensi dan atribusi, lalu salin alamat file aslinya.\n- **Openverse, Unsplash, dan Pexels**: untuk mencari foto stok/berlisensi. Ikuti lisensi tiap foto, cantumkan kredit bila diminta, dan gunakan direct link yang disediakan layanan, bukan menyalin alamat pratinjau yang dapat kedaluwarsa.\n\nHindari Google Drive, Google Photos, Dropbox, dan media sosial sebagai host gambar artikel kecuali layanan itu memberi direct link publik yang stabil. Link berbagi mereka biasanya membuka halaman pratinjau, membutuhkan izin, atau berubah.\n\n## Langkah membuat link image di ImgBB\n\n- **Langkah 1:** siapkan gambar JPG, PNG, GIF, atau WebP. Kecilkan ukuran bila sangat besar; lebar sekitar 1200 sampai 1600 piksel biasanya cukup untuk artikel.\n- **Langkah 2:** hapus metadata lokasi/EXIF bila gambar berasal dari kamera HP dan lokasinya sensitif. Banyak editor galeri punya pilihan hapus data lokasi saat membagikan.\n- **Langkah 3:** buka [imgbb.com](https://imgbb.com), tekan **Start uploading**, pilih gambar dari perangkat.\n- **Langkah 4:** atur masa kedaluwarsa menjadi tidak kedaluwarsa bila tersedia dan gambar memang untuk artikel jangka panjang.\n- **Langkah 5:** unggah, lalu pada hasil unggahan cari pilihan **Direct link**. Salin alamat yang diawali `https://` dan berakhiran ekstensi gambar.\n- **Langkah 6:** buka link itu di tab penyamaran untuk memastikan gambar tampil tanpa login.\n- **Langkah 7:** tempel ke artikel Markdown atau HTML seperti contoh di bawah.\n\n## Langkah di Postimages\n\n- Buka [postimages.org](https://postimages.org), pilih gambar, dan unggah.\n- Pada hasil unggahan salin **Direct link** untuk gambar penuh. Jangan memakai **Thumbnail for forums** kecuali kamu memang ingin gambar kecil yang menaut ke galeri.\n- Periksa pilihan kedaluwarsa dan metadata sebelum mengunggah. Bila memakai akun, aktifkan penghapusan EXIF bila tersedia dan gambar mengandung lokasi.\n\n## Langkah di Catbox\n\n- Buka [catbox.moe](https://catbox.moe), pilih file gambar, lalu unggah.\n- Salin link file yang diberikan. Link itu biasanya langsung menunjuk ke file gambar.\n- Karena file tidak diubah layanan, hapus EXIF/GPS dan periksa isi gambar sebelum mengunggah.\n\n## Memakai link image di Markdown\n\nFormatnya tanda seru, teks alternatif dalam kurung siku, lalu direct link dalam kurung biasa:\n\n```markdown\n![Diagram alur pendaftaran akun samaran](https://i.ibb.co/contoh/diagram.jpg)\n```\n\nTeks alternatif wajib ada. Tulis penjelasan singkat isi gambar untuk pembaca yang tidak dapat melihatnya, misalnya `![Grafik jumlah artikel per bulan](https://...)`, bukan `![gambar](https://...)`.\n\nSetelah gambar, beri keterangan dan kredit bila perlu:\n\n```markdown\n![Foto perpustakaan kota pada sore hari](https://contoh.com/perpustakaan.jpg)\n\n*Foto: nama fotografer, lisensi CC BY 4.0, melalui Wikimedia Commons.*\n```\n\n## Memakai link image di HTML\n\nPada artikel format HTML + CSS + JavaScript, gunakan elemen `img` dengan `src` HTTPS dan `alt`:\n\n```html\n<figure>\n  <img src=\"https://i.ibb.co/contoh/diagram.jpg\" alt=\"Diagram alur pendaftaran akun samaran\" loading=\"lazy\" referrerpolicy=\"no-referrer\" style=\"max-width:100%;height:auto\">\n  <figcaption>Diagram alur pendaftaran. Sumber: karya penulis.</figcaption>\n</figure>\n```\n\nJangan menambahkan `onerror`, `onclick`, atau script pelacak pada gambar. Azaelve menolak event handler dan gambar non-HTTPS saat artikel diterbitkan.\n\n## Pemeriksaan sebelum menerbitkan\n\n- Link diawali `https://`, bukan `http://`, `data:`, `blob:`, atau jalur file lokal.\n- Link membuka gambar langsung di tab penyamaran tanpa login.\n- Gambar tidak mengandung data pribadi, kode QR pribadi, dokumen identitas, atau lokasi sensitif.\n- Kamu punya hak memakai gambar dan sudah menulis kredit/lisensi yang diwajibkan.\n- Teks alternatif menjelaskan gambar, bukan mengulang judul artikel.\n- Jumlah gambar maksimal 20 per artikel dan ukuran tampilannya tidak membuat halaman berat.\n- Simpan salinan asli dan catat link-nya. Layanan gratis dapat menghapus gambar, mengubah ketentuan, atau berhenti beroperasi.\n\n## Masalah yang sering terjadi\n\n### Gambar tidak tampil, yang tampil hanya ikon rusak\n\nKemungkinan link-nya link galeri, bukan direct link, atau host melarang hotlink. Buka link di tab penyamaran, cari pilihan Direct link/Hotlink, atau pindah ke layanan lain.\n\n### Link berakhiran .jpg tetapi tetap ditolak\n\nPeriksa apakah alamat memakai `https://`, tidak mengandung username/password, bukan alamat IP lokal, dan tidak mengandung spasi. Salin ulang link dari layanan tanpa tanda kutip tambahan.\n\n### Gambar tampil di komputerku tetapi tidak di HP pembaca\n\nHost mungkin memblokir wilayah, membutuhkan cookie, atau link-nya kedaluwarsa. Gunakan direct link publik yang stabil dan tes di jaringan lain.\n\n### Bolehkah memakai gambar dari Google Images\n\nTidak otomatis boleh. Google Images adalah mesin pencari, bukan pemilik gambar. Buka sumber aslinya, periksa lisensi, dan gunakan gambar dari Wikimedia Commons, Openverse, Unsplash, Pexels, atau karya sendiri bila izinnya tidak jelas.\n\n### Bolehkah mengunggah tangkapan layar percakapan\n\nSebaiknya tidak. Sensor nama, foto profil, nomor, tautan, dan detail pribadi sampai tidak dapat dikenali, atau tulis ulang isinya sebagai kutipan anonim. Gambar yang mengungkap identitas orang lain melanggar [aturan artikel Azaelve](https://azaelve.cv/artikel/aturan-artikel-azaelve).\n"]
+    ];
+    for(const s of ruleSeeds){
+      await env.DB.prepare("INSERT INTO articles(slug,title,body,category,tags,hub_slug,author_id,status,format,created_at,updated_at) VALUES(?,?,?,?,?,?,1,'published','markdown',?,?) ON CONFLICT(slug) DO UPDATE SET title=excluded.title,body=excluded.body,category=excluded.category,tags=excluded.tags,hub_slug=excluded.hub_slug,status='published',format='markdown',updated_at=excluded.updated_at")
+        .bind(s[0],s[1],s[5],s[2],s[3],s[4],now(),now()).run();
     }
     const a=await env.DB.prepare("SELECT COUNT(*) n FROM articles").first();
     if(!a.n){
@@ -290,7 +377,7 @@ function layout({title,user,content,sidebarExtra="",desc="Azaelve — artikel pu
     :`<a href="/masuk">Masuk</a> · <a href="/daftar">Buat akun</a>`;
   return `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)} — Azaelve</title><meta name="description" content="${esc(desc)}">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='white'/%3E%3Ctext x='50' y='72' font-size='72' text-anchor='middle' font-family='Georgia'%3EZ%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="/favicon.svg">
 <style>
 :root{--bg:#f6f6f6;--surface:#fff;--surface-2:#f8f9fa;--surface-3:#eaecf0;--text:#202122;--muted:#54595d;--border:#a2a9b1;--border-light:#eaecf0;--link:#3366cc;--link-visited:#795cb2;--accent:#3366cc;--accent-dark:#2a4b8d;--accent-hover:#447ff5;--notice-bg:#eaf3ff;--notice-border:#a7d7f9;--warn-bg:#fef6e7;--warn-border:#fc3;--error-bg:#fee7e6;--error-border:#d33;--shadow:0 1px 2px rgba(0,0,0,.06)}
 @media(prefers-color-scheme:dark){:root{--bg:#101418;--surface:#1b1f24;--surface-2:#22262c;--surface-3:#2c3138;--text:#eaecf0;--muted:#a2a9b1;--border:#54595d;--border-light:#333a42;--link:#88a3e8;--link-visited:#c5a3ff;--notice-bg:#1d2b3a;--notice-border:#3366cc;--warn-bg:#3a2f14;--warn-border:#a80;--error-bg:#3d1a1a;--error-border:#d33;--shadow:none}}
@@ -467,13 +554,13 @@ iframe{max-width:100%}
 <h3>Navigasi</h3><ul><li><a href="/">Halaman Utama</a></li><li><a href="/terbaru">Artikel terbaru</a></li><li><a href="/populer">Artikel populer</a></li><li><a href="/acak">Artikel acak</a></li><li><a href="/hubs">Hubs</a></li><li><a href="/chat">Chat publik</a></li></ul>
 <h3>Kategori</h3><ul>${CATEGORIES.map(c=>`<li><a href="/kategori/${slugify(c)}">${esc(c)}</a></li>`).join("")}</ul>
 <h3>Penulis</h3><ul><li><a href="/daftar">Buat akun samaran</a></li><li><a href="/dashboard">Dashboard</a></li><li><a href="/bookmark">Bookmark saya</a></li><li><a href="/mengikuti">Penulis diikuti</a></li></ul>
-<h3>Tentang</h3><ul><li><a href="/privasi">Privasi</a></li><li><a href="/artikel/selamat-datang-di-azaelve">Tentang Azaelve</a></li></ul>
+<h3>Tentang</h3><ul><li><a href="/privasi">Privasi</a></li><li><a href="/artikel/aturan-artikel-azaelve">Aturan artikel</a></li><li><a href="/artikel/cara-membuat-link-image-dengan-website-publik">Panduan link image</a></li><li><a href="/artikel/selamat-datang-di-azaelve">Tentang Azaelve</a></li></ul>
 ${sidebarExtra}</nav>
 <main class="main">${content}</main></div>
-<footer class="footer">Azaelve di azaelve.cv — tanpa email wajib, tanpa iklan, tanpa pelacak analitik. Isi artikel adalah tanggung jawab penulisnya. <a href="/privasi">Kebijakan privasi</a></footer>
+<footer class="footer">Azaelve di azaelve.cv — tanpa email wajib, tanpa iklan, tanpa pelacak analitik. Isi artikel adalah tanggung jawab penulisnya. <a href="/privasi">Kebijakan privasi</a> · <a href="/artikel/aturan-artikel-azaelve">Aturan artikel</a></footer>
 </body></html>`;
 }
-function html(body,status=200,headers={}){return new Response(body,{status,headers:{"content-type":"text/html; charset=utf-8","x-content-type-options":"nosniff","referrer-policy":"no-referrer","x-frame-options":"DENY","content-security-policy":"default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'self'; form-action 'self'",...headers}});}
+function html(body,status=200,headers={}){return new Response(body,{status,headers:{"content-type":"text/html; charset=utf-8","x-content-type-options":"nosniff","referrer-policy":"no-referrer","x-frame-options":"DENY","content-security-policy":"default-src 'self'; img-src 'self' https:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'self'; form-action 'self'",...headers}});}
 function redirect(to,headers={}){return new Response(null,{status:303,headers:{location:to,...headers}});}
 const articleSelect=`SELECT a.*,u.username AS author_name FROM articles a JOIN users u ON u.id=a.author_id`;
 function articleList(rows){
@@ -660,7 +747,7 @@ ${a?"":`<div class="notice"><strong>Impor dari file:</strong> unggah .md, .txt, 
 <div class="field"><label>Format isi</label><select name="format">
 <option value="markdown" ${a?.format!=="html"?"selected":""}>Markdown / teks (aman, dirender server)</option>
 <option value="html" ${a?.format==="html"?"selected":""}>HTML + CSS + JavaScript (sandbox terisolasi)</option></select>
-<div class="meta">Mode HTML menjalankan kode hanya di iframe sandbox tanpa akses sesi/cookie/jaringan.</div></div>
+<div class="meta">Mode HTML menjalankan kode hanya di iframe sandbox tanpa akses sesi/cookie/jaringan. Gambar wajib berupa link image https:// dengan teks alternatif; baca <a href="/artikel/aturan-artikel-azaelve">aturan artikel</a> dan <a href="/artikel/cara-membuat-link-image-dengan-website-publik">panduan link image</a>.</div></div>
 <div class="field"><label>Isi artikel</label><textarea name="body" rows="24" maxlength="60000" required placeholder="Tulis ringkasan pembuka…&#10;&#10;## Bagian pertama&#10;Isi…">${esc(a?.body||"")}</textarea></div>
 <div class="field"><label class="check"><input type="checkbox" name="anonymous" value="1" ${a?.anonymous?"checked":""}> Terbitkan sebagai Anonim (username tidak ditampilkan)</label></div>
 <div class="field"><label>Status</label><select name="status"><option value="published" ${a?.status==="published"?"selected":""}>Publik</option><option value="draft" ${a?.status==="draft"?"selected":""}>Draf</option></select></div>
@@ -739,6 +826,7 @@ export default {
         if(path==="/api/cari"){const q=(url.searchParams.get("q")||"").slice(0,120);const like=`%${q}%`;
           const r=q?(await env.DB.prepare("SELECT slug,title,category,tags,views,created_at FROM articles WHERE status='published' AND (title LIKE ? OR body LIKE ? OR tags LIKE ?) ORDER BY views DESC LIMIT 50").bind(like,like,like).all()).results:[];
           return Response.json({q,results:r});}
+        if(path==="/favicon.svg")return new Response("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='white'/><text x='50' y='72' font-size='72' text-anchor='middle' font-family='Georgia'>A</text></svg>",{headers:{"content-type":"image/svg+xml","x-content-type-options":"nosniff","cache-control":"public, max-age=86400"}});
         if(path==="/robots.txt")return new Response("User-agent: *\nAllow: /\nDisallow: /dashboard\nDisallow: /tulis\nSitemap: https://azaelve.cv/sitemap.xml\n",{headers:{"content-type":"text/plain"}});
         if(path==="/sitemap.xml"){const rows=(await env.DB.prepare("SELECT slug,updated_at FROM articles WHERE status='published' ORDER BY updated_at DESC LIMIT 5000").all()).results;
           const hubs=(await env.DB.prepare("SELECT slug FROM hubs").all()).results;
@@ -818,7 +906,7 @@ Kode ini untuk halaman lupa kata sandi. Jangan bagikan ke siapa pun.</div>
 <p><a href="/tulis">Tulis artikel pertama</a> · <a href="/dashboard">Ke dashboard</a></p>`;
           return new Response(layout({title:"Akun dibuat",user:{username,csrf:""},content}),
             {status:200,headers:{"content-type":"text/html; charset=utf-8","x-content-type-options":"nosniff","referrer-policy":"no-referrer","x-frame-options":"DENY",
-            "content-security-policy":"default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'self'; form-action 'self'",
+            "content-security-policy":"default-src 'self'; img-src 'self' https:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'self'; form-action 'self'",
             "set-cookie":[cookie,"zl_oauth_pending=; Path=/auth; HttpOnly; Secure; SameSite=Lax; Max-Age=0"]}});
         }
         if(!user)return redirect("/masuk");
@@ -838,6 +926,10 @@ Kode ini untuk halaman lupa kata sandi. Jangan bagikan ke siapa pun.</div>
           const status=form.get("status")==="draft"?"draft":"published";
           const format=form.get("format")==="html"?"html":"markdown";
           if(title.length<4||body.length<40)return html(layout({title:"Artikel belum lengkap",user,content:"<h1>Artikel belum lengkap</h1><p>Judul minimal 4 karakter dan isi minimal 40 karakter.</p><p><a href='/tulis'>Kembali menulis</a></p>"}),400);
+          if(status==="published"){
+            const ruleError=validateArticle(body,format);
+            if(ruleError)return html(layout({title:"Artikel melanggar aturan",user,content:`<h1>Artikel belum bisa diterbitkan</h1><div class="error">${esc(ruleError)}</div><p>Perbaiki isi artikel, atau simpan sebagai draf untuk diperbaiki. Baca <a href="/artikel/aturan-artikel-azaelve">aturan artikel Azaelve</a>.</p><p><a href="/tulis">Kembali ke editor</a></p>`}),400);
+          }
           const idm=path.match(/^\/tulis\/(\d+)$/);
           if(idm){
             const a=await env.DB.prepare("SELECT * FROM articles WHERE id=? AND author_id=?").bind(+idm[1],user.id).first();

@@ -73,3 +73,18 @@ Homepage URL `https://azaelve.cv`, Authorization callback URL
 `https://azaelve.cv/auth/github/callback`.
 Selama variabel belum dipasang, tombol tampil "(belum aktif)" dan login username
 samaran tetap berjalan normal.
+
+## Aturan artikel & link image (21 Desember 2026)
+- Artikel live: [Aturan artikel Azaelve](https://azaelve.cv/artikel/aturan-artikel-azaelve)
+  dan [Cara membuat link image dengan website publik](https://azaelve.cv/artikel/cara-membuat-link-image-dengan-website-publik).
+  Sumber: `docs/rules-artikel.md`, `docs/panduan-link-image.md`.
+- Setiap gambar wajib berupa **link image https:// publik langsung** dengan teks
+  alternatif/alt; maksimal 20 gambar dan 100 tautan per artikel.
+- Saat menerbitkan, server menolak data:/blob:/file:/javascript:, gambar
+  non-HTTPS, form/iframe/object/embed/base/meta-refresh, event handler HTML,
+  input kata sandi, dan tautan unduhan executable. Draf masih bisa disimpan
+  untuk diperbaiki.
+- CSP halaman utama `img-src 'self' https:`; CSP sandbox artikel HTML
+  `img-src https:` tanpa data:/blob:, plus object/frame/worker/manifest none.
+- Gambar Markdown `![alt](https://...)` kini dirender sebagai gambar lazy-load
+  dengan `referrerpolicy="no-referrer"`.
