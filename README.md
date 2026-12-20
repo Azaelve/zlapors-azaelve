@@ -1,5 +1,7 @@
 # zlapors/azaelve
 
+**zlapors/azaelve** artinya **zlapors atau azaelve** — dua nama untuk platform yang sama.
+
 Platform artikel publik pseudonim yang mengutamakan privasi penulis dan mudah dicari pembaca.
 Live: https://azaelve.cv
 
