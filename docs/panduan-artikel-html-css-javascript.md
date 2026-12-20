@@ -79,6 +79,6 @@ Karena terisolasi, jangan menulis artikel yang meminta pembaca memasukkan kata s
 Keduanya bisa anonim per artikel, dan keduanya muncul di pencarian, hub, dan profil penulis yang sama.
 
 
-## Three.js
+## Script eksternal dan Three.js
 
-Three.js didukung lewat satu CDN resmi cdnjs 0.160.0 dengan SRI; script eksternal lain tetap ditolak dan fetch tetap diblokir. Lihat artikel Panduan Three.js di Azaelve dan `docs/panduan-threejs.md`.
+Three.js sudah dihapus dari Azaelve dan semua script eksternal ditolak. Tulis JavaScript inline murni di dalam artikel. Lihat artikel Catatan penghapusan Three.js dari Azaelve.

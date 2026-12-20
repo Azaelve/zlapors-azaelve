@@ -89,13 +89,34 @@ samaran tetap berjalan normal.
 - Gambar Markdown `![alt](https://...)` kini dirender sebagai gambar lazy-load
   dengan `referrerpolicy="no-referrer"`.
 
-## Three.js di artikel (21 Desember 2026)
-- Artikel HTML mendukung **Three.js 0.160.0** dari satu CDN resmi exact-URL
-  cdnjs dengan SRI; itu satu-satunya script eksternal yang diizinkan.
-- Keamanan tetap ketat: iframe sandbox tanpa `allow-same-origin`, CSP
-  `script-src` hanya inline + file Three.js tersebut, `connect-src 'none'`
-  (fetch/XHR/WebSocket/sendBeacon ditolak server dan diblokir browser),
-  import module jaringan dan CDN/library lain ditolak saat menerbitkan.
-- Artikel live: [Panduan Three.js](https://azaelve.cv/artikel/panduan-threejs-di-azaelve)
-  dan [Demo Three.js](https://azaelve.cv/artikel/demo-threejs-azaelve).
-  Sumber: `docs/panduan-threejs.md`, `docs/demo-threejs.html`.
+## Penghapusan Three.js (21 Desember 2026)
+- Dukungan Three.js dihapus atas permintaan pemilik situs. Izin CDN cdnjs
+  dicabut; demo dan panduan Three.js dihapus dari website.
+- Semua script eksternal kini ditolak saat menerbitkan artikel HTML. CSP
+  sandbox `script-src` hanya `'unsafe-inline'`, dan `connect-src 'none'`
+  tetap memblokir fetch/XHR/WebSocket/sendBeacon.
+- Artikel catatan: [Catatan penghapusan Three.js](https://azaelve.cv/artikel/catatan-penghapusan-threejs).
+  Sumber: `docs/catatan-penghapusan-threejs.md`.
+
+## Login email & reset kata sandi via Resend (21 Desember 2026)
+- Email **opsional**, tidak ditampilkan publik. Pengguna dapat menambah email
+  saat daftar atau dari dashboard; email aktif setelah verifikasi kode
+  8 digit sekali pakai (berlaku 10 menit, maks 5 percobaan).
+- Email terverifikasi bisa dipakai untuk **masuk** menggantikan username.
+- **Lupa kata sandi lewat email** di `/lupa-password`: minta kode, kode
+  sekali pakai dikirim ke email, lalu reset dengan kode + kata sandi baru.
+  Respons permintaan selalu generik agar email terdaftar tidak bocor.
+  Reset berhasil mengeluarkan semua sesi lama. Kode pemulihan lama tetap
+  bisa dipakai sebagai jalur alternatif.
+- Email disimpan terenkripsi (AES-GCM) + hash untuk pencarian login;
+  database hanya menyimpan hash kode, bukan kode asli.
+
+### Mengaktifkan Resend (pemilik situs)
+1. Buat akun Resend, tambah domain `mail.azaelve.cv`, pasang record DNS
+   DKIM/SPF/return-path yang diberikan Resend di Cloudflare, tunggu verified.
+2. Buat API key Resend dengan permission **Sending access**.
+3. Pasang secret Worker `RESEND_API_KEY` (jangan commit ke repo, jangan
+   kirim lewat chat biasa). Opsional: `EMAIL_FROM` (default
+   `Azaelve <no-reply@mail.azaelve.cv>`) dan `EMAIL_ENCRYPTION_KEY`.
+Selama `RESEND_API_KEY` belum dipasang, UI menampilkan email belum aktif
+dan tidak berpura-pura mengirim kode.

@@ -1,11 +1,8 @@
 // Azaelve — platform artikel publik pseudonim, privasi-first.
 // Cloudflare Worker + D1. Tanpa email wajib, tanpa analytics, tanpa menyimpan IP pembaca/penulis.
 const CATEGORIES = ["Teknologi","Anime & Manga","Game","Cerita","Panduan","Opini","Sains","Sejarah","Musik","Film"];
-// Satu-satunya script eksternal yang boleh dimuat artikel HTML: Three.js versi
-// tetap dari cdnjs, dikunci exact-URL di validasi + CSP sandbox + SRI di panduan.
-// Tidak ada CDN bebas dan connect-src tetap 'none' (fetch/XHR/WebSocket ditolak).
-const THREE_CDN = "https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.min.js";
-const THREE_SRI = "sha384-qOkzR5Ke/XkQxuGVJ9hpFEpDlcoLtWwVYhnJf06cLIZa2vaIptSqaubivErzmD5O";
+// Artikel HTML hanya boleh memakai JavaScript inline. Semua script eksternal
+// ditolak dan connect-src tetap 'none' (fetch/XHR/WebSocket ditolak).
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const slugify = s => String(s||"").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"").slice(0,90) || "artikel";
 const now = () => Math.floor(Date.now()/1000);
@@ -84,25 +81,15 @@ function validateArticle(body,format){
       return reject("Media audio/video hanya boleh memakai link https:// publik.");
     if(/<\s*link\b[^>]*\bhref\s*=\s*["']?\s*(?!https:\/\/)/i.test(scan))
       return reject("Sumber eksternal HTML hanya boleh memakai link https:// publik.");
-    // Script eksternal: HANYA Three.js exact-URL dari cdnjs, maksimal satu.
-    // Library/CDN lain ditolak; tulis JavaScript sendiri inline di sandbox.
+    // Semua script eksternal dilarang, termasuk Three.js/CDN/library lain.
+    // Tulis JavaScript sendiri inline di sandbox.
     const scriptTags=[...scan.matchAll(/<\s*script\b[^>]*>/gi)];
-    let externalScripts=0;
     for(const tag of scriptTags){
-      const src=tag[0].match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-      if(!src)continue;
-      externalScripts++;
-      const url=(src[1]||src[2]||src[3]||"").trim();
-      if(url!==THREE_CDN)
-        return reject("Script eksternal dilarang, kecuali Three.js resmi Azaelve: "+THREE_CDN+" (satu-satunya CDN yang diizinkan). Library lain harus ditulis inline.");
-      const integrity=tag[0].match(/\bintegrity\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-      if(integrity&&(integrity[1]||integrity[2]||"").trim()!==THREE_SRI)
-        return reject("Atribut integrity Three.js tidak cocok. Gunakan integrity=\""+THREE_SRI+"\" atau hapus atribut itu.");
+      if(/\bsrc\s*=/i.test(tag[0]))
+        return reject("Script eksternal dilarang, termasuk Three.js dan library dari CDN. Tulis JavaScript inline di dalam artikel.");
     }
-    if(externalScripts>1)
-      return reject("Maksimal satu script eksternal per artikel: Three.js dari CDN resmi Azaelve.");
     if(/\bimport\s*\(|\bfrom\s*["']https?:\/\//i.test(scan))
-      return reject("Import module dari jaringan dilarang. Gunakan tag script Three.js resmi lalu global THREE.");
+      return reject("Import module dari jaringan dilarang. Tulis JavaScript inline di dalam artikel.");
     if(/\bfetch\s*\(|XMLHttpRequest|new\s+WebSocket|navigator\.sendBeacon|new\s+EventSource/i.test(scan))
       return reject("Artikel tidak boleh mengirim data ke jaringan: fetch/XHR/WebSocket/sendBeacon dilarang dan diblokir CSP connect-src 'none'.");
   }
@@ -148,7 +135,7 @@ function sandboxFrame(code,title){
   // origin-nya opaque, tidak bisa membaca cookie/sesi/DOM halaman induk.
   // CSP di dalam frame melarang jaringan keluar kecuali gambar/font/media https.
   // data:/blob: sengaja tidak diizinkan: gambar wajib link image https publik.
-  const doc=`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' ${THREE_CDN}; style-src 'unsafe-inline'; img-src https:; font-src https:; media-src https:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'none'"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:sans-serif;margin:16px;color:#202122}img{max-width:100%;height:auto}</style></head><body>${code}</body></html>`;
+  const doc=`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https:; font-src https:; media-src https:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'none'"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:sans-serif;margin:16px;color:#202122}img{max-width:100%;height:auto}</style></head><body>${code}</body></html>`;
   return `<iframe title="${esc(title)}" sandbox="allow-scripts" referrerpolicy="no-referrer" loading="lazy" style="width:100%;height:520px;border:1px solid #a2a9b1;background:#fff" srcdoc="${esc(doc)}"></iframe>
   <p class="meta">Konten interaktif di atas berjalan dalam sandbox terisolasi: tidak dapat mengakses akun, cookie, atau sesi pembaca, dan tidak dapat mengirim data ke jaringan.</p>`;
 }
@@ -173,14 +160,17 @@ async function ensureDB(env){
 `CREATE INDEX IF NOT EXISTS idx_chat_created ON chat_messages(created_at DESC)`,
 `CREATE TABLE IF NOT EXISTS oauth_accounts(provider TEXT NOT NULL,provider_id_hash TEXT NOT NULL,user_id INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(provider,provider_id_hash))`,
 `CREATE TABLE IF NOT EXISTS oauth_pending(token_hash TEXT PRIMARY KEY,provider TEXT NOT NULL,provider_id_hash TEXT NOT NULL,suggested TEXT DEFAULT '',link_user_id INTEGER,expires_at INTEGER NOT NULL)`,
-`CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)`];
+`CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)`,
+`CREATE TABLE IF NOT EXISTS email_codes(user_id INTEGER NOT NULL,purpose TEXT NOT NULL,code_hash TEXT NOT NULL,expires_at INTEGER NOT NULL,attempts INTEGER DEFAULT 0,created_at INTEGER NOT NULL,PRIMARY KEY(user_id,purpose))`];
     for(const s of stmts) await env.DB.prepare(s).run();
-    // Rename Zlapors -> Azaelve untuk data sistem lama (idempoten, hanya akun/artikel sistem).
-    await env.DB.prepare("UPDATE users SET username=CASE WHEN NOT EXISTS(SELECT 1 FROM users WHERE username='azaelve' AND id<>1) THEN 'azaelve' ELSE username END,bio=REPLACE(bio,'Zlapors','Azaelve') WHERE id=1 AND role='system'").run();
+    // Username 'azaelve' milik pemilik situs: akun sistem memakai 'azaelve_sistem'
+    // agar Muhammad bisa mendaftar sebagai Azaelve dengan kode klaim admin.
+    await env.DB.prepare("UPDATE users SET username='azaelve_sistem',bio=REPLACE(bio,'Zlapors','Azaelve') WHERE id=1 AND role='system' AND username IN ('azaelve','zlapors') AND NOT EXISTS(SELECT 1 FROM users WHERE username='azaelve_sistem' AND id<>1)").run();
     await env.DB.prepare("UPDATE articles SET title=REPLACE(title,'Zlapors','Azaelve'),body=REPLACE(body,'Zlapors','Azaelve'),tags=REPLACE(tags,'zlapors','azaelve'),slug=REPLACE(slug,'zlapors','azaelve') WHERE author_id=1").run();
     const cols=(await env.DB.prepare("PRAGMA table_info(users)").all()).results.map(c=>c.name);
-    for(const [col,def] of [["display_name","TEXT DEFAULT ''"],["website","TEXT DEFAULT ''"],["location","TEXT DEFAULT ''"]])
+    for(const [col,def] of [["display_name","TEXT DEFAULT ''"],["website","TEXT DEFAULT ''"],["location","TEXT DEFAULT ''"],["email_hash","TEXT"],["email_enc","TEXT"],["email_verified_at","INTEGER"],["pending_email_hash","TEXT"],["pending_email_enc","TEXT"]])
       if(!cols.includes(col)) await env.DB.prepare(`ALTER TABLE users ADD COLUMN ${col} ${def}`).run();
+    await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_hash ON users(email_hash) WHERE email_hash IS NOT NULL").run();
     const acols=(await env.DB.prepare("PRAGMA table_info(articles)").all()).results.map(c=>c.name);
     if(!acols.includes("format")) await env.DB.prepare("ALTER TABLE articles ADD COLUMN format TEXT DEFAULT 'markdown'").run();
     const c=await env.DB.prepare("SELECT COUNT(*) n FROM hubs").first();
@@ -194,28 +184,25 @@ async function ensureDB(env){
       for(const h of hubs) await env.DB.prepare("INSERT OR IGNORE INTO hubs(slug,name,description,created_at) VALUES(?,?,?,?)").bind(h[0],h[1],h[2],now()).run();
     }
 
-    await env.DB.prepare("INSERT OR IGNORE INTO users(id,username,pass_hash,salt,bio,role,created_at) VALUES(1,'azaelve',?,?,'Akun sistem Azaelve.','system',?)")
+    await env.DB.prepare("INSERT OR IGNORE INTO users(id,username,pass_hash,salt,bio,role,created_at) VALUES(1,'azaelve_sistem',?,?,'Akun sistem Azaelve.','system',?)")
       .bind(randToken(24),randToken(16),now()).run();
     const ruleSeeds=[
-      ["aturan-artikel-azaelve","Aturan artikel Azaelve","Panduan","aturan,rules,keamanan,gambar,link-image","panduan","Aturan ini dibuat agar Azaelve tetap aman untuk pembaca, penulis, dan website itu sendiri. Artikel yang melanggar dapat disembunyikan, diturunkan menjadi draf, atau dihapus. Akun yang berulang kali melanggar dapat diblokir. Moderator dapat bertindak tanpa pemberitahuan bila risikonya mendesak, misalnya phishing, malware, atau penyebaran data pribadi.\n\n## Aturan gambar: hanya link image HTTPS\n\n- Setiap gambar **wajib berupa link image**, yaitu alamat langsung ke file gambar yang diawali `https://`. Azaelve tidak menerima unggahan gambar langsung ke server artikel.\n- Di Markdown gunakan `![teks alternatif](https://contoh.com/gambar.jpg)`. Teks alternatif wajib diisi dan menjelaskan isi gambar.\n- Di HTML gunakan `<img src=\"https://contoh.com/gambar.jpg\" alt=\"Penjelasan gambar\">`.\n- Dilarang memakai `data:` URI, `blob:`, `file:`, alamat `http://` tanpa enkripsi, alamat lokal/privat, alamat dengan username/password, dan gambar yang disamarkan sebagai file lain.\n- Maksimal 20 gambar per artikel. Gunakan gambar seperlunya, kompres sebelum diunggah ke layanan gambar, dan jangan memakai gambar raksasa yang membuat halaman berat.\n- Hanya unggah gambar yang kamu buat sendiri, berlisensi bebas, atau kamu punya izin memakainya. Tulis kredit dan lisensi bila diwajibkan pemilik gambar.\n- Jangan mengunggah gambar berisi KTP, kartu keluarga, paspor, tiket, kode QR pribadi, kata sandi, token, alamat rumah, plat kendaraan orang lain, tangkapan layar percakapan pribadi, atau metadata lokasi. Hapus EXIF/GPS sebelum mengunggah.\n- Gambar dari host luar dapat mencatat alamat IP pembaca di server host tersebut. Azaelve mengirim gambar dengan `referrerpolicy=\"no-referrer\"` dan lazy loading, tetapi penulis tetap wajib memilih host yang tepercaya dan tidak memakai piksel pelacak.\n- Dilarang gambar berkedip berbahaya, gambar menipu seperti tombol unduh palsu, captcha palsu, peringatan virus palsu, dan gambar yang meniru tampilan login.\n\nPanduan membuat link image ada di artikel [Cara membuat link image dengan website publik](https://azaelve.cv/artikel/cara-membuat-link-image-dengan-website-publik).\n\n## Dilarang mencuri data dan menipu pembaca\n\n- Dilarang phishing: halaman, formulir, tombol, atau tautan yang meniru Azaelve, Google, GitHub, bank, dompet digital, sekolah, kantor, atau layanan lain untuk meminta kata sandi, OTP, PIN, kode pemulihan, private key, atau data pembayaran.\n- Artikel HTML/JavaScript tidak boleh meminta kata sandi, OTP, token, cookie, atau data pribadi. Sandbox memang memblokir pengiriman jaringan, tetapi percobaan menipu tetap pelanggaran.\n- Dilarang script pencuri, keylogger, clipboard hijacking, cryptominer, fingerprinting agresif, pop-up paksa, redirect paksa, dan kode yang mencoba keluar dari sandbox.\n- Dilarang menyisipkan iframe, object, embed, form, base, meta refresh, event handler HTML seperti `onclick`, serta tautan `javascript:`, `vbscript:`, `data:`, `blob:`, dan `file:`.\n- Tautan unduhan file executable seperti `.exe`, `.msi`, `.bat`, `.cmd`, `.scr`, `.ps1`, `.apk`, dan `.jar` dilarang di artikel publik. Bila membahas keamanan, jelaskan konsepnya tanpa menyediakan malware atau payload siap pakai.\n- Dilarang tautan pemendek yang menyembunyikan tujuan berbahaya, tautan afiliasi tersembunyi, dan judul clickbait yang menjanjikan hadiah palsu.\n\n## Spam dan manipulasi\n\n- Dilarang spam artikel, chat, tag, hub, bookmark, follow, laporan palsu, dan pembuatan banyak akun untuk menghindari moderasi.\n- Satu artikel untuk satu topik. Jangan menyalin artikel yang sama berulang-ulang dengan judul berbeda.\n- Maksimal 100 tautan per artikel. Tautan harus relevan dengan isi, bukan daftar promosi.\n- Dilarang SEO spam, kata kunci berulang tanpa makna, teks tersembunyi, dan artikel hasil salin tempel massal.\n- Promosi produk/jasa harus jujur, relevan, dan tidak menyamar sebagai ulasan independen. Cantumkan hubungan afiliasi atau sponsor.\n\n## Privasi dan keselamatan orang\n\n- Dilarang doxxing: nama asli yang tidak publik, alamat, nomor telepon, email pribadi, lokasi real-time, jadwal, data keluarga, data kesehatan, dan dokumen identitas orang lain.\n- Dilarang pelecehan, ancaman, pemerasan, ajakan kekerasan, dan konten yang membahayakan anak. Konten seksual yang melibatkan anak dilarang mutlak dan akan ditindak paling serius.\n- Jangan menulis data pribadimu sendiri bila tidak perlu. Nama samaran tidak melindungi bila isi artikel mengungkap identitasmu.\n- Cerita pengalaman pribadi harus menghilangkan detail yang dapat mengidentifikasi orang lain, kecuali ada izin jelas.\n\n## Hak cipta dan kejujuran isi\n\n- Tulis dengan kata-katamu sendiri. Kutipan singkat boleh dengan atribusi dan tautan sumber.\n- Dilarang menyalin artikel, buku, lirik, kode, gambar, atau manga/anime bajakan secara utuh tanpa izin.\n- Cantumkan sumber untuk klaim penting, statistik, dan kutipan. Bedakan fakta, opini, rumor, dan fiksi.\n- Dilarang informasi palsu yang berbahaya, misalnya instruksi medis, keuangan, atau keamanan yang menyesatkan. Beri konteks dan batas keahlianmu.\n- Artikel yang dibuat atau dibantu AI tetap tanggung jawab penulis; periksa fakta, tautan, dan hak ciptanya sebelum terbit.\n\n## Keamanan teknis yang diterapkan Azaelve\n\n- Markdown di-escape sebelum dirender, sehingga HTML mentah di mode Markdown tidak dijalankan.\n- Gambar Markdown hanya dirender bila berupa link `https://` yang valid dan memiliki teks alternatif.\n- Artikel HTML/CSS/JavaScript berjalan di iframe sandbox tanpa akses cookie, sesi, DOM induk, formulir, dan jaringan keluar. CSP sandbox hanya mengizinkan gambar/font/media HTTPS dan satu script eksternal exact-URL Three.js 0.160.0 dari cdnjs; fetch/XHR/WebSocket tetap diblokir connect-src 'none'.\n- Saat artikel diterbitkan, sistem menolak pola berbahaya yang terdeteksi, termasuk data URI, skema tautan berbahaya, form/iframe/embed, event handler, input kata sandi, gambar non-HTTPS, dan tautan executable.\n- Batas laju diterapkan untuk pendaftaran, login, pemulihan, posting, dan chat. CSRF, cookie HttpOnly/Secure/SameSite, hash kata sandi PBKDF2, dan header keamanan dipakai untuk melindungi akun.\n- Sistem otomatis bukan jaminan sempurna. Pembaca tetap harus waspada: periksa alamat situs sebelum login, jangan masukkan OTP/kata sandi dari tautan artikel, dan laporkan artikel mencurigakan.\n\n## Penegakan dan banding\n\n- Pelanggaran ringan: artikel disembunyikan atau diminta diperbaiki.\n- Phishing, malware, doxxing, spam massal, dan eksploitasi: artikel dihapus dan akun dapat diblokir permanen.\n- Bila artikelmu disembunyikan dan kamu merasa itu kekeliruan, perbaiki isi yang bermasalah lalu hubungi moderator melalui chat publik dengan menyebut judul artikel, tanpa membagikan data pribadi atau kode rahasia.\n- Aturan dapat diperbarui mengikuti risiko baru. Versi yang berlaku adalah versi terbaru di artikel ini.\n"],
+      ["aturan-artikel-azaelve","Aturan artikel Azaelve","Panduan","aturan,rules,keamanan,gambar,link-image","panduan","Aturan ini dibuat agar Azaelve tetap aman untuk pembaca, penulis, dan website itu sendiri. Artikel yang melanggar dapat disembunyikan, diturunkan menjadi draf, atau dihapus. Akun yang berulang kali melanggar dapat diblokir. Moderator dapat bertindak tanpa pemberitahuan bila risikonya mendesak, misalnya phishing, malware, atau penyebaran data pribadi.\n\n## Aturan gambar: hanya link image HTTPS\n\n- Setiap gambar **wajib berupa link image**, yaitu alamat langsung ke file gambar yang diawali `https://`. Azaelve tidak menerima unggahan gambar langsung ke server artikel.\n- Di Markdown gunakan `![teks alternatif](https://contoh.com/gambar.jpg)`. Teks alternatif wajib diisi dan menjelaskan isi gambar.\n- Di HTML gunakan `<img src=\"https://contoh.com/gambar.jpg\" alt=\"Penjelasan gambar\">`.\n- Dilarang memakai `data:` URI, `blob:`, `file:`, alamat `http://` tanpa enkripsi, alamat lokal/privat, alamat dengan username/password, dan gambar yang disamarkan sebagai file lain.\n- Maksimal 20 gambar per artikel. Gunakan gambar seperlunya, kompres sebelum diunggah ke layanan gambar, dan jangan memakai gambar raksasa yang membuat halaman berat.\n- Hanya unggah gambar yang kamu buat sendiri, berlisensi bebas, atau kamu punya izin memakainya. Tulis kredit dan lisensi bila diwajibkan pemilik gambar.\n- Jangan mengunggah gambar berisi KTP, kartu keluarga, paspor, tiket, kode QR pribadi, kata sandi, token, alamat rumah, plat kendaraan orang lain, tangkapan layar percakapan pribadi, atau metadata lokasi. Hapus EXIF/GPS sebelum mengunggah.\n- Gambar dari host luar dapat mencatat alamat IP pembaca di server host tersebut. Azaelve mengirim gambar dengan `referrerpolicy=\"no-referrer\"` dan lazy loading, tetapi penulis tetap wajib memilih host yang tepercaya dan tidak memakai piksel pelacak.\n- Dilarang gambar berkedip berbahaya, gambar menipu seperti tombol unduh palsu, captcha palsu, peringatan virus palsu, dan gambar yang meniru tampilan login.\n\nPanduan membuat link image ada di artikel [Cara membuat link image dengan website publik](https://azaelve.cv/artikel/cara-membuat-link-image-dengan-website-publik).\n\n## Dilarang mencuri data dan menipu pembaca\n\n- Dilarang phishing: halaman, formulir, tombol, atau tautan yang meniru Azaelve, Google, GitHub, bank, dompet digital, sekolah, kantor, atau layanan lain untuk meminta kata sandi, OTP, PIN, kode pemulihan, private key, atau data pembayaran.\n- Artikel HTML/JavaScript tidak boleh meminta kata sandi, OTP, token, cookie, atau data pribadi. Sandbox memang memblokir pengiriman jaringan, tetapi percobaan menipu tetap pelanggaran.\n- Dilarang script pencuri, keylogger, clipboard hijacking, cryptominer, fingerprinting agresif, pop-up paksa, redirect paksa, dan kode yang mencoba keluar dari sandbox.\n- Dilarang menyisipkan iframe, object, embed, form, base, meta refresh, event handler HTML seperti `onclick`, serta tautan `javascript:`, `vbscript:`, `data:`, `blob:`, dan `file:`.\n- Tautan unduhan file executable seperti `.exe`, `.msi`, `.bat`, `.cmd`, `.scr`, `.ps1`, `.apk`, dan `.jar` dilarang di artikel publik. Bila membahas keamanan, jelaskan konsepnya tanpa menyediakan malware atau payload siap pakai.\n- Dilarang tautan pemendek yang menyembunyikan tujuan berbahaya, tautan afiliasi tersembunyi, dan judul clickbait yang menjanjikan hadiah palsu.\n\n## Spam dan manipulasi\n\n- Dilarang spam artikel, chat, tag, hub, bookmark, follow, laporan palsu, dan pembuatan banyak akun untuk menghindari moderasi.\n- Satu artikel untuk satu topik. Jangan menyalin artikel yang sama berulang-ulang dengan judul berbeda.\n- Maksimal 100 tautan per artikel. Tautan harus relevan dengan isi, bukan daftar promosi.\n- Dilarang SEO spam, kata kunci berulang tanpa makna, teks tersembunyi, dan artikel hasil salin tempel massal.\n- Promosi produk/jasa harus jujur, relevan, dan tidak menyamar sebagai ulasan independen. Cantumkan hubungan afiliasi atau sponsor.\n\n## Privasi dan keselamatan orang\n\n- Dilarang doxxing: nama asli yang tidak publik, alamat, nomor telepon, email pribadi, lokasi real-time, jadwal, data keluarga, data kesehatan, dan dokumen identitas orang lain.\n- Dilarang pelecehan, ancaman, pemerasan, ajakan kekerasan, dan konten yang membahayakan anak. Konten seksual yang melibatkan anak dilarang mutlak dan akan ditindak paling serius.\n- Jangan menulis data pribadimu sendiri bila tidak perlu. Nama samaran tidak melindungi bila isi artikel mengungkap identitasmu.\n- Cerita pengalaman pribadi harus menghilangkan detail yang dapat mengidentifikasi orang lain, kecuali ada izin jelas.\n\n## Hak cipta dan kejujuran isi\n\n- Tulis dengan kata-katamu sendiri. Kutipan singkat boleh dengan atribusi dan tautan sumber.\n- Dilarang menyalin artikel, buku, lirik, kode, gambar, atau manga/anime bajakan secara utuh tanpa izin.\n- Cantumkan sumber untuk klaim penting, statistik, dan kutipan. Bedakan fakta, opini, rumor, dan fiksi.\n- Dilarang informasi palsu yang berbahaya, misalnya instruksi medis, keuangan, atau keamanan yang menyesatkan. Beri konteks dan batas keahlianmu.\n- Artikel yang dibuat atau dibantu AI tetap tanggung jawab penulis; periksa fakta, tautan, dan hak ciptanya sebelum terbit.\n\n## Keamanan teknis yang diterapkan Azaelve\n\n- Markdown di-escape sebelum dirender, sehingga HTML mentah di mode Markdown tidak dijalankan.\n- Gambar Markdown hanya dirender bila berupa link `https://` yang valid dan memiliki teks alternatif.\n- Artikel HTML/CSS/JavaScript berjalan di iframe sandbox tanpa akses cookie, sesi, DOM induk, formulir, dan jaringan keluar. CSP sandbox hanya mengizinkan JavaScript inline serta gambar/font/media HTTPS; semua script eksternal, termasuk Three.js, ditolak dan fetch/XHR/WebSocket tetap diblokir connect-src 'none'.\n- Saat artikel diterbitkan, sistem menolak pola berbahaya yang terdeteksi, termasuk data URI, skema tautan berbahaya, form/iframe/embed, event handler, input kata sandi, gambar non-HTTPS, dan tautan executable.\n- Batas laju diterapkan untuk pendaftaran, login, pemulihan, posting, dan chat. CSRF, cookie HttpOnly/Secure/SameSite, hash kata sandi PBKDF2, dan header keamanan dipakai untuk melindungi akun.\n- Sistem otomatis bukan jaminan sempurna. Pembaca tetap harus waspada: periksa alamat situs sebelum login, jangan masukkan OTP/kata sandi dari tautan artikel, dan laporkan artikel mencurigakan.\n\n## Penegakan dan banding\n\n- Pelanggaran ringan: artikel disembunyikan atau diminta diperbaiki.\n- Phishing, malware, doxxing, spam massal, dan eksploitasi: artikel dihapus dan akun dapat diblokir permanen.\n- Bila artikelmu disembunyikan dan kamu merasa itu kekeliruan, perbaiki isi yang bermasalah lalu hubungi moderator melalui chat publik dengan menyebut judul artikel, tanpa membagikan data pribadi atau kode rahasia.\n- Aturan dapat diperbarui mengikuti risiko baru. Versi yang berlaku adalah versi terbaru di artikel ini.\n"],
       ["cara-membuat-link-image-dengan-website-publik","Cara membuat link image dengan website publik","Panduan","gambar,link-image,imgbb,postimages,catbox,panduan","panduan","Di Azaelve setiap gambar harus berupa **link image**: alamat langsung `https://` ke file gambar. Kamu mengunggah gambar ke website image hosting publik, menyalin direct link-nya, lalu menempelkannya ke artikel. Cara ini membuat artikel ringan dan menghindari unggahan file berbahaya langsung ke Azaelve.\n\n## Apa itu direct link gambar\n\nDirect link membuka file gambarnya sendiri, biasanya berakhiran `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, atau `.avif`, misalnya:\n\n```text\nhttps://i.ibb.co/contoh/gambar.jpg\n```\n\nLink halaman galeri berbeda: link itu membuka halaman website berisi gambar, iklan, dan tombol lain. Link galeri **tidak** bisa dipakai sebagai gambar artikel. Bila layanan memberi beberapa pilihan, pilih yang bernama **Direct link**, **Direct URL**, **Hotlink**, atau **HTML full image**, lalu ambil alamat di dalam `src=\"...\"` bila bentuknya kode HTML.\n\nTes sederhana: buka link di tab penyamaran. Bila yang tampil hanya gambar di latar kosong, itu direct link. Bila tampil halaman website lengkap, itu bukan direct link.\n\n## Pilihan website publik\n\nKetentuan, batas ukuran, dan masa simpan layanan dapat berubah. Periksa halaman ketentuan layanan sebelum mengunggah gambar penting, dan simpan salinan asli gambar di perangkatmu.\n\n- **ImgBB** di [imgbb.com](https://imgbb.com): unggah tanpa akun atau dengan akun, memberi viewer link, direct link, HTML, dan BBCode. Cocok untuk kebutuhan umum. Pilih direct link, bukan viewer link.\n- **Postimages** di [postimages.org](https://postimages.org): unggah tanpa akun, memberi direct link dan hotlink untuk website/forum. Periksa pengaturan masa simpan dan metadata; akun dapat membantu mengelola gambar.\n- **Catbox** di [catbox.moe](https://catbox.moe): unggah file dan menerima link file langsung yang sederhana. Baca ketentuan penggunaannya, terutama untuk penggunaan komersial dan jenis konten yang dilarang.\n- **Wikimedia Commons** di [commons.wikimedia.org](https://commons.wikimedia.org): untuk gambar berlisensi bebas yang sudah ada. Buka halaman file, periksa lisensi dan atribusi, lalu salin alamat file aslinya.\n- **Openverse, Unsplash, dan Pexels**: untuk mencari foto stok/berlisensi. Ikuti lisensi tiap foto, cantumkan kredit bila diminta, dan gunakan direct link yang disediakan layanan, bukan menyalin alamat pratinjau yang dapat kedaluwarsa.\n\nHindari Google Drive, Google Photos, Dropbox, dan media sosial sebagai host gambar artikel kecuali layanan itu memberi direct link publik yang stabil. Link berbagi mereka biasanya membuka halaman pratinjau, membutuhkan izin, atau berubah.\n\n## Langkah membuat link image di ImgBB\n\n- **Langkah 1:** siapkan gambar JPG, PNG, GIF, atau WebP. Kecilkan ukuran bila sangat besar; lebar sekitar 1200 sampai 1600 piksel biasanya cukup untuk artikel.\n- **Langkah 2:** hapus metadata lokasi/EXIF bila gambar berasal dari kamera HP dan lokasinya sensitif. Banyak editor galeri punya pilihan hapus data lokasi saat membagikan.\n- **Langkah 3:** buka [imgbb.com](https://imgbb.com), tekan **Start uploading**, pilih gambar dari perangkat.\n- **Langkah 4:** atur masa kedaluwarsa menjadi tidak kedaluwarsa bila tersedia dan gambar memang untuk artikel jangka panjang.\n- **Langkah 5:** unggah, lalu pada hasil unggahan cari pilihan **Direct link**. Salin alamat yang diawali `https://` dan berakhiran ekstensi gambar.\n- **Langkah 6:** buka link itu di tab penyamaran untuk memastikan gambar tampil tanpa login.\n- **Langkah 7:** tempel ke artikel Markdown atau HTML seperti contoh di bawah.\n\n## Langkah di Postimages\n\n- Buka [postimages.org](https://postimages.org), pilih gambar, dan unggah.\n- Pada hasil unggahan salin **Direct link** untuk gambar penuh. Jangan memakai **Thumbnail for forums** kecuali kamu memang ingin gambar kecil yang menaut ke galeri.\n- Periksa pilihan kedaluwarsa dan metadata sebelum mengunggah. Bila memakai akun, aktifkan penghapusan EXIF bila tersedia dan gambar mengandung lokasi.\n\n## Langkah di Catbox\n\n- Buka [catbox.moe](https://catbox.moe), pilih file gambar, lalu unggah.\n- Salin link file yang diberikan. Link itu biasanya langsung menunjuk ke file gambar.\n- Karena file tidak diubah layanan, hapus EXIF/GPS dan periksa isi gambar sebelum mengunggah.\n\n## Memakai link image di Markdown\n\nFormatnya tanda seru, teks alternatif dalam kurung siku, lalu direct link dalam kurung biasa:\n\n```markdown\n![Diagram alur pendaftaran akun samaran](https://i.ibb.co/contoh/diagram.jpg)\n```\n\nTeks alternatif wajib ada. Tulis penjelasan singkat isi gambar untuk pembaca yang tidak dapat melihatnya, misalnya `![Grafik jumlah artikel per bulan](https://...)`, bukan `![gambar](https://...)`.\n\nSetelah gambar, beri keterangan dan kredit bila perlu:\n\n```markdown\n![Foto perpustakaan kota pada sore hari](https://contoh.com/perpustakaan.jpg)\n\n*Foto: nama fotografer, lisensi CC BY 4.0, melalui Wikimedia Commons.*\n```\n\n## Memakai link image di HTML\n\nPada artikel format HTML + CSS + JavaScript, gunakan elemen `img` dengan `src` HTTPS dan `alt`:\n\n```html\n<figure>\n  <img src=\"https://i.ibb.co/contoh/diagram.jpg\" alt=\"Diagram alur pendaftaran akun samaran\" loading=\"lazy\" referrerpolicy=\"no-referrer\" style=\"max-width:100%;height:auto\">\n  <figcaption>Diagram alur pendaftaran. Sumber: karya penulis.</figcaption>\n</figure>\n```\n\nJangan menambahkan `onerror`, `onclick`, atau script pelacak pada gambar. Azaelve menolak event handler dan gambar non-HTTPS saat artikel diterbitkan.\n\n## Pemeriksaan sebelum menerbitkan\n\n- Link diawali `https://`, bukan `http://`, `data:`, `blob:`, atau jalur file lokal.\n- Link membuka gambar langsung di tab penyamaran tanpa login.\n- Gambar tidak mengandung data pribadi, kode QR pribadi, dokumen identitas, atau lokasi sensitif.\n- Kamu punya hak memakai gambar dan sudah menulis kredit/lisensi yang diwajibkan.\n- Teks alternatif menjelaskan gambar, bukan mengulang judul artikel.\n- Jumlah gambar maksimal 20 per artikel dan ukuran tampilannya tidak membuat halaman berat.\n- Simpan salinan asli dan catat link-nya. Layanan gratis dapat menghapus gambar, mengubah ketentuan, atau berhenti beroperasi.\n\n## Masalah yang sering terjadi\n\n### Gambar tidak tampil, yang tampil hanya ikon rusak\n\nKemungkinan link-nya link galeri, bukan direct link, atau host melarang hotlink. Buka link di tab penyamaran, cari pilihan Direct link/Hotlink, atau pindah ke layanan lain.\n\n### Link berakhiran .jpg tetapi tetap ditolak\n\nPeriksa apakah alamat memakai `https://`, tidak mengandung username/password, bukan alamat IP lokal, dan tidak mengandung spasi. Salin ulang link dari layanan tanpa tanda kutip tambahan.\n\n### Gambar tampil di komputerku tetapi tidak di HP pembaca\n\nHost mungkin memblokir wilayah, membutuhkan cookie, atau link-nya kedaluwarsa. Gunakan direct link publik yang stabil dan tes di jaringan lain.\n\n### Bolehkah memakai gambar dari Google Images\n\nTidak otomatis boleh. Google Images adalah mesin pencari, bukan pemilik gambar. Buka sumber aslinya, periksa lisensi, dan gunakan gambar dari Wikimedia Commons, Openverse, Unsplash, Pexels, atau karya sendiri bila izinnya tidak jelas.\n\n### Bolehkah mengunggah tangkapan layar percakapan\n\nSebaiknya tidak. Sensor nama, foto profil, nomor, tautan, dan detail pribadi sampai tidak dapat dikenali, atau tulis ulang isinya sebagai kutipan anonim. Gambar yang mengungkap identitas orang lain melanggar [aturan artikel Azaelve](https://azaelve.cv/artikel/aturan-artikel-azaelve).\n"]
     ];
     for(const s of ruleSeeds){
       await env.DB.prepare("INSERT INTO articles(slug,title,body,category,tags,hub_slug,author_id,status,format,created_at,updated_at) VALUES(?,?,?,?,?,?,1,'published','markdown',?,?) ON CONFLICT(slug) DO UPDATE SET title=excluded.title,body=excluded.body,category=excluded.category,tags=excluded.tags,hub_slug=excluded.hub_slug,status='published',format='markdown',updated_at=excluded.updated_at")
         .bind(s[0],s[1],s[5],s[2],s[3],s[4],now(),now()).run();
     }
-    const threeSeeds=[
-      ["panduan-threejs-di-azaelve","Panduan Three.js di Azaelve","Panduan","threejs,webgl,3d,javascript,panduan,keamanan","panduan","markdown","Azaelve mendukung **Three.js** di artikel format HTML + CSS + JavaScript, dengan keamanan diprioritaskan: hanya satu file library dari satu alamat CDN tetap yang boleh dimuat, dan artikel tetap tidak bisa mengirim data ke jaringan.\n\n## Yang diizinkan, persisnya\n\n- Satu tag script eksternal, hanya alamat ini, tanpa diubah sedikit pun:\n\n```html\n<script src=\"https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.min.js\" integrity=\"sha384-qOkzR5Ke/XkQxuGVJ9hpFEpDlcoLtWwVYhnJf06cLIZa2vaIptSqaubivErzmD5O\" crossorigin=\"anonymous\"></script>\n```\n\n- Versi dikunci di **0.160.0** dari cdnjs. Atribut `integrity` (SRI) membuat browser menolak file bila isinya berubah dari hash yang tercatat.\n- Setelah tag itu, pakai global `THREE` dari script inline biasa. Contoh hidupnya ada di artikel [Demo Three.js di Azaelve](https://azaelve.cv/artikel/demo-threejs-azaelve).\n- Maksimal **satu** script eksternal per artikel.\n\n## Yang tetap dilarang dan diblokir\n\n- Script eksternal lain: CDN lain, versi Three.js lain, jQuery, library apa pun. Tulis JavaScript tambahanmu inline.\n- `import` module dari jaringan dan dynamic import.\n- Mengirim data: `fetch`, `XMLHttpRequest`, `WebSocket`, `sendBeacon`, `EventSource`. CSP sandbox `connect-src 'none'` memblokirnya di browser, dan server menolak artikel yang memuat pola itu saat diterbitkan.\n- Keluar dari sandbox: artikel berjalan di iframe `sandbox=\"allow-scripts\"` tanpa `allow-same-origin`, jadi tidak bisa membaca cookie, sesi, atau DOM halaman Azaelve.\n- Model/texture yang dimuat lewat jaringan bebas. Texture gambar hanya bisa dari link image `https://` publik (aturan gambar tetap berlaku) dan host gambar harus mengizinkan CORS agar WebGL bisa memakainya; bila tidak, gambar ditolak browser. Paling aman: buat geometri dan warna prosedural seperti demo, tanpa aset luar.\n- Cryptominer, fingerprinting, dan kode yang membebani perangkat pembaca tetap pelanggaran [aturan artikel](https://azaelve.cv/artikel/aturan-artikel-azaelve).\n\n## Contoh minimal siap salin\n\nPilih format isi **HTML + CSS + JavaScript (sandbox terisolasi)** di editor, lalu tempel:\n\n```html\n<div id=\"app\" style=\"height:420px\"></div>\n<p id=\"status\">Memuat Three.js…</p>\n<script src=\"https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.min.js\" integrity=\"sha384-qOkzR5Ke/XkQxuGVJ9hpFEpDlcoLtWwVYhnJf06cLIZa2vaIptSqaubivErzmD5O\" crossorigin=\"anonymous\"></script>\n<script>\n(function(){\n  var status=document.getElementById('status');\n  if(!window.THREE){status.textContent='Three.js gagal dimuat.';return;}\n  var app=document.getElementById('app');\n  var renderer;\n  try{renderer=new THREE.WebGLRenderer({antialias:true});}\n  catch(e){status.textContent='WebGL tidak tersedia di perangkat ini.';return;}\n  renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));\n  renderer.setSize(app.clientWidth,420);\n  app.appendChild(renderer.domElement);\n  var scene=new THREE.Scene();\n  scene.background=new THREE.Color(0x101418);\n  var camera=new THREE.PerspectiveCamera(60,app.clientWidth/420,0.1,100);\n  camera.position.z=5;\n  var cube=new THREE.Mesh(\n    new THREE.BoxGeometry(1.6,1.6,1.6),\n    new THREE.MeshStandardMaterial({color:0xb91c1c,roughness:0.35,metalness:0.1})\n  );\n  scene.add(cube);\n  scene.add(new THREE.AmbientLight(0xffffff,0.7));\n  var light=new THREE.DirectionalLight(0xffffff,2);\n  light.position.set(3,4,5);\n  scene.add(light);\n  status.textContent='Kubus Three.js berjalan di sandbox Azaelve.';\n  var reduce=window.matchMedia('(prefers-reduced-motion: reduce)').matches;\n  function frame(){\n    if(!document.hidden&&!reduce){cube.rotation.x+=0.01;cube.rotation.y+=0.014;}\n    renderer.render(scene,camera);\n    requestAnimationFrame(frame);\n  }\n  frame();\n})();\n</script>\n```\n\n## Tips agar ringan dan sopan ke pembaca\n\n- Batasi `devicePixelRatio` maksimal 2 dan jumlah objek; HP pembaca bukan server render.\n- Hormati `prefers-reduced-motion` dan berhenti menganimasikan saat tab tersembunyi, seperti contoh di atas.\n- Sediakan teks penjelasan di luar canvas agar artikel tetap bermakna bila WebGL tidak tersedia, dan jangan jadikan canvas satu-satunya isi.\n- Tinggi frame sandbox adalah 520px; buat canvas sekitar 420px agar teks status tetap terlihat.\n- Simpan sebagai draf dulu, periksa tampilannya, baru terbitkan. Bila artikel ditolak saat terbit, pesan errornya menyebut aturan yang dilanggar.\n\n## Kenapa dibatasi seketat ini\n\nLibrary bebas dari CDN mana pun berarti kode pihak ketiga yang tidak bisa diverifikasi Azaelve berjalan di browser pembaca. Dengan satu alamat exact-URL, versi terkunci, SRI, CSP `script-src` hanya untuk file itu, dan `connect-src 'none'`, Three.js bisa dipakai untuk visual 3D tanpa membuka jalur pencurian data atau script asing. Bila versi resmi yang diizinkan berubah, panduan ini dan validasi server akan diperbarui bersamaan.\n"],
-      ["demo-threejs-azaelve","Demo Three.js di Azaelve","Teknologi","threejs,webgl,3d,demo,javascript","teknologi","html","<h2>Demo Three.js di Azaelve</h2>\n<p>Scene 3D ini berjalan di dalam sandbox artikel Azaelve. Satu-satunya script eksternal yang dimuat adalah Three.js 0.160.0 dari cdnjs dengan SRI; artikel tidak bisa mengakses akun pembaca dan tidak bisa mengirim data ke jaringan. Panduan lengkapnya: <a href=\"https://azaelve.cv/artikel/panduan-threejs-di-azaelve\" target=\"_blank\" rel=\"noopener noreferrer\">Panduan Three.js di Azaelve</a>.</p>\n<div id=\"app\" style=\"height:380px;border:1px solid #a2a9b1\"></div>\n<p id=\"status\">Memuat Three.js…</p>\n<button id=\"toggle\" type=\"button\">Jeda putaran</button>\n<script src=\"https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.min.js\" integrity=\"sha384-qOkzR5Ke/XkQxuGVJ9hpFEpDlcoLtWwVYhnJf06cLIZa2vaIptSqaubivErzmD5O\" crossorigin=\"anonymous\"></script>\n<script>\n(function(){\n  var status=document.getElementById('status');\n  var button=document.getElementById('toggle');\n  if(!window.THREE){status.textContent='Three.js gagal dimuat. Periksa koneksi lalu muat ulang halaman.';button.disabled=true;return;}\n  var app=document.getElementById('app');\n  var renderer;\n  try{renderer=new THREE.WebGLRenderer({antialias:true});}\n  catch(e){status.textContent='WebGL tidak tersedia di perangkat ini, jadi scene 3D tidak dapat ditampilkan.';button.disabled=true;return;}\n  function size(){return {w:Math.max(app.clientWidth,280),h:380};}\n  var s=size();\n  renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));\n  renderer.setSize(s.w,s.h);\n  app.appendChild(renderer.domElement);\n  var scene=new THREE.Scene();\n  scene.background=new THREE.Color(0x101418);\n  var camera=new THREE.PerspectiveCamera(60,s.w/s.h,0.1,100);\n  camera.position.set(0,1.4,6.2);\n  camera.lookAt(0,0,0);\n  var group=new THREE.Group();\n  var cube=new THREE.Mesh(\n    new THREE.BoxGeometry(1.7,1.7,1.7),\n    new THREE.MeshStandardMaterial({color:0xb91c1c,roughness:0.32,metalness:0.15})\n  );\n  var ring=new THREE.Mesh(\n    new THREE.TorusGeometry(2.15,0.07,16,90),\n    new THREE.MeshStandardMaterial({color:0xd4af37,roughness:0.25,metalness:0.65})\n  );\n  ring.rotation.x=Math.PI/2.6;\n  group.add(cube);\n  group.add(ring);\n  scene.add(group);\n  scene.add(new THREE.AmbientLight(0xffffff,0.75));\n  var key=new THREE.DirectionalLight(0xffffff,2.2);\n  key.position.set(3,5,4);\n  scene.add(key);\n  var fill=new THREE.PointLight(0x7dd3fc,18,20);\n  fill.position.set(-4,2,3);\n  scene.add(fill);\n  var reduce=window.matchMedia('(prefers-reduced-motion: reduce)').matches;\n  var paused=reduce;\n  function syncButton(){button.textContent=paused?'Putar lagi':'Jeda putaran';}\n  syncButton();\n  button.addEventListener('click',function(){paused=!paused;syncButton();});\n  status.textContent='Three.js '+THREE.REVISION+' berjalan. Kubus merah dan cincin emas dibuat prosedural, tanpa aset luar.';\n  window.addEventListener('resize',function(){\n    var n=size();\n    camera.aspect=n.w/n.h;\n    camera.updateProjectionMatrix();\n    renderer.setSize(n.w,n.h);\n  });\n  function frame(){\n    if(!document.hidden&&!paused){\n      cube.rotation.x+=0.009;\n      cube.rotation.y+=0.013;\n      ring.rotation.z+=0.006;\n      group.position.y=Math.sin(Date.now()/900)*0.12;\n    }\n    renderer.render(scene,camera);\n    requestAnimationFrame(frame);\n  }\n  frame();\n})();\n</script>\n"]
-    ];
-    for(const s of threeSeeds){
-      await env.DB.prepare("INSERT INTO articles(slug,title,body,category,tags,hub_slug,author_id,status,format,created_at,updated_at) VALUES(?,?,?,?,?,?,1,'published',?,?,?) ON CONFLICT(slug) DO UPDATE SET title=excluded.title,body=excluded.body,category=excluded.category,tags=excluded.tags,hub_slug=excluded.hub_slug,status='published',format=excluded.format,updated_at=excluded.updated_at")
-        .bind(s[0],s[1],s[6],s[2],s[3],s[4],s[5],now(),now()).run();
-    }
+    // Three.js dihapus 21 Des 2026: hapus demo/panduan sistem lama dan
+    // terbitkan catatan penghapusannya. Idempoten pada setiap ensureDB.
+    await env.DB.prepare("DELETE FROM articles WHERE author_id=1 AND slug IN ('panduan-threejs-di-azaelve','demo-threejs-azaelve')").run();
+    await env.DB.prepare("INSERT INTO articles(slug,title,body,category,tags,hub_slug,author_id,status,format,created_at,updated_at) VALUES(?,?,?,?,?,?,1,'published','markdown',?,?) ON CONFLICT(slug) DO UPDATE SET title=excluded.title,body=excluded.body,category=excluded.category,tags=excluded.tags,hub_slug=excluded.hub_slug,status='published',format='markdown',updated_at=excluded.updated_at")
+      .bind("catatan-penghapusan-threejs","Catatan penghapusan Three.js dari Azaelve","Pada 21 Desember 2026, dukungan Three.js dihapus dari Azaelve atas permintaan pemilik situs.\n\n## Yang berubah\n\n- Izin memuat Three.js dari CDN cdnjs dicabut.\n- Artikel demo Three.js dan panduan Three.js dihapus dari website.\n- Semua script eksternal kini ditolak saat artikel HTML diterbitkan, termasuk Three.js dan library dari CDN lain.\n- CSP sandbox artikel kembali hanya mengizinkan JavaScript inline dari artikel itu sendiri, tanpa alamat script eksternal. Fetch, XHR, WebSocket, sendBeacon, dan EventSource tetap diblokir dengan `connect-src 'none'`.\n- Artikel HTML tetap berjalan di iframe sandbox tanpa akses cookie, sesi, atau DOM halaman Azaelve.\n\n## Dampak untuk penulis\n\nArtikel lama yang memuat Three.js dari CDN tidak akan lagi menjalankan library tersebut dan perlu ditulis ulang memakai JavaScript inline murni, misalnya Canvas 2D bawaan browser, atau diganti menjadi artikel Markdown biasa. Aturan gambar tidak berubah: gambar tetap wajib berupa link image `https://` publik langsung dengan teks alternatif.\n\nPenghapusan ini menyederhanakan permukaan keamanan Azaelve: tidak ada lagi kode JavaScript pihak ketiga yang dimuat dari jaringan ke dalam artikel pembaca.\n","Panduan","threejs,penghapusan,keamanan,panduan","panduan",now(),now()).run();
     const a=await env.DB.prepare("SELECT COUNT(*) n FROM articles").first();
     if(!a.n){
       // Penulis sistem internal, tidak bisa login (hash acak tidak diketahui).
-      await env.DB.prepare("INSERT OR IGNORE INTO users(id,username,pass_hash,salt,bio,role,created_at) VALUES(1,'azaelve',?,?,'Akun sistem Azaelve.','system',?)")
+      await env.DB.prepare("INSERT OR IGNORE INTO users(id,username,pass_hash,salt,bio,role,created_at) VALUES(1,'azaelve_sistem',?,?,'Akun sistem Azaelve.','system',?)")
         .bind(randToken(24),randToken(16),now()).run();
       const seeds=[
 ["Selamat datang di Azaelve","Panduan","azaelve,panduan,privasi","panduan",
@@ -283,6 +270,49 @@ async function currentUser(req,env){
   return row;
 }
 
+
+const emailReady=env=>!!env.RESEND_API_KEY;
+const normEmail=e=>String(e||"").trim().toLowerCase();
+const validEmail=e=>/^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/.test(e)&&e.length<=254;
+async function emailKey(env){
+  const material=env.EMAIL_ENCRYPTION_KEY||env.ADMIN_CLAIM_HASH||"azaelve-email";
+  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("azaelve-email:"+material));
+  return crypto.subtle.importKey("raw",digest,"AES-GCM",false,["encrypt","decrypt"]);
+}
+async function encryptEmail(env,email){
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const ct=await crypto.subtle.encrypt({name:"AES-GCM",iv},await emailKey(env),new TextEncoder().encode(email));
+  return b64u(iv)+"."+b64u(ct);
+}
+function unb64u(s){s=s.replace(/-/g,"+").replace(/_/g,"/");while(s.length%4)s+="=";const bin=atob(s),b=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)b[i]=bin.charCodeAt(i);return b;}
+async function decryptEmail(env,enc){
+  try{const [iv,ct]=String(enc||"").split(".");
+  const pt=await crypto.subtle.decrypt({name:"AES-GCM",iv:unb64u(iv)},await emailKey(env),unb64u(ct));
+  return new TextDecoder().decode(pt);}catch{return "";}
+}
+function maskEmail(email){const [a,d]=String(email||"").split("@");return a&&d?esc(a.slice(0,2)+"•••@"+d):"";}
+async function sendEmail(env,to,subject,text){
+  if(!emailReady(env))return false;
+  const r=await fetch("https://api.resend.com/emails",{method:"POST",
+    headers:{authorization:`Bearer ${env.RESEND_API_KEY}`,"content-type":"application/json"},
+    body:JSON.stringify({from:env.EMAIL_FROM||"Azaelve <no-reply@mail.azaelve.cv>",to:[to],subject,text})});
+  return r.ok;
+}
+async function issueEmailCode(env,userId,email,purpose){
+  const code=String(crypto.getRandomValues(new Uint32Array(1))[0]%100000000).padStart(8,"0");
+  await env.DB.prepare("INSERT OR REPLACE INTO email_codes(user_id,purpose,code_hash,expires_at,attempts,created_at) VALUES(?,?,?,?,0,?)")
+    .bind(userId,purpose,await sha256(userId+":"+purpose+":"+code),now()+600,now()).run();
+  const label=purpose==="verify"?"verifikasi email":"reset kata sandi";
+  return sendEmail(env,email,`Kode ${label} Azaelve`,
+    `Kode ${label} Azaelve kamu: ${code}\n\nKode berlaku 10 menit dan hanya bisa dipakai sekali. Abaikan email ini bila kamu tidak memintanya. Jangan bagikan kode ini ke siapa pun.`);
+}
+async function checkEmailCode(env,userId,purpose,code){
+  const row=await env.DB.prepare("SELECT * FROM email_codes WHERE user_id=? AND purpose=?").bind(userId,purpose).first();
+  if(!row||row.expires_at<now()||row.attempts>=5){if(row)await env.DB.prepare("DELETE FROM email_codes WHERE user_id=? AND purpose=?").bind(userId,purpose).run();return false;}
+  if(!timingEq(await sha256(userId+":"+purpose+":"+String(code||"").trim()),row.code_hash)){
+    await env.DB.prepare("UPDATE email_codes SET attempts=attempts+1 WHERE user_id=? AND purpose=?").bind(userId,purpose).run();return false;}
+  await env.DB.prepare("DELETE FROM email_codes WHERE user_id=? AND purpose=?").bind(userId,purpose).run();return true;
+}
 const OAUTH={
   google:{label:"Google",mark:"G",idEnv:"GOOGLE_CLIENT_ID",secretEnv:"GOOGLE_CLIENT_SECRET",
     authUrl:"https://accounts.google.com/o/oauth2/v2/auth",tokenUrl:"https://oauth2.googleapis.com/token",
@@ -392,9 +422,18 @@ Pilih username samaran untuk tampil publik — boleh berbeda dari nama akun ${o.
 <button class="btn">Buat akun dan masuk</button></form>`;
   return html(layout({title:"Pilih username samaran",user,content}),error?400:200);
 }
-function forgotPage(user,error=""){
+function forgotPage(env,user,error="",notice=""){
   const content=`<h1>Lupa kata sandi</h1><div class="subtitle">Pulihkan akun dengan kode pemulihan</div>
-${error?`<div class="error">${esc(error)}</div>`:""}
+${error?`<div class="error">${esc(error)}</div>`:""}${notice?`<div class="notice">${esc(notice)}</div>`:""}
+<h2>Reset lewat email</h2>
+${emailReady(env)?`<p class="meta">Masukkan email terverifikasi yang terhubung ke akunmu. Kami mengirim kode sekali pakai yang berlaku 10 menit. Respons halaman ini selalu sama, terdaftar atau tidak, agar email pengguna tidak bocor.</p>
+<form method="post" action="/lupa-password/email"><div class="field"><label>Email</label><input type="email" name="email" required autocomplete="email"></div><button class="plain">Kirim kode reset</button></form>
+<form method="post" action="/lupa-password/kode">
+<div class="field"><label>Email</label><input type="email" name="email" required autocomplete="email"></div>
+<div class="field"><label>Kode dari email</label><input type="text" name="code" inputmode="numeric" pattern="[0-9]{8}" required autocomplete="one-time-code"></div>
+<div class="field"><label>Kata sandi baru</label><input type="password" name="password" minlength="10" required autocomplete="new-password"></div>
+<button class="btn">Reset kata sandi dengan kode email</button></form>`:`<p class="meta">Reset lewat email belum aktif karena pemilik situs belum memasang Resend. Gunakan kode pemulihan di bawah.</p>`}
+<h2>Reset lewat kode pemulihan</h2>
 <div class="notice">Masukkan username samaran dan <strong>kode pemulihan</strong> yang ditampilkan sekali saat kamu mendaftar.
 Setelah berhasil, kode pemulihan lama tidak berlaku dan kamu menerima kode baru. Semua sesi login lama dikeluarkan.</div>
 <form method="post" action="/lupa-password">
@@ -403,7 +442,7 @@ Setelah berhasil, kode pemulihan lama tidak berlaku dan kamu menerima kode baru.
 <div class="field"><label>Kata sandi baru</label><input type="password" name="password" minlength="10" required autocomplete="new-password"></div>
 <button class="btn">Atur kata sandi baru</button></form>
 <p>Ingat kata sandimu? <a href="/masuk">Masuk</a> · Belum punya akun? <a href="/daftar">Buat akun samaran</a></p>
-<p class="meta">Tanpa kode pemulihan, akun pseudonim tidak bisa dipulihkan — itu konsekuensi tidak adanya email.</p>`;
+<p class="meta">Email bersifat opsional. Tanpa email terverifikasi dan tanpa kode pemulihan, akun pseudonim tidak bisa dipulihkan.</p>`;
   return html(layout({title:"Lupa kata sandi",user,content}),error?400:200);
 }
 function layout({title,user,content,sidebarExtra="",desc="Azaelve — artikel publik pseudonim yang mengutamakan privasi penulis dan mudah dicari pembaca."}){
@@ -708,12 +747,13 @@ ${user&&user.id!==author.id?`<form method="post" action="/ikuti/${author.id}"><i
 }
 function authPage(env,user,mode,error=""){
   const isReg=mode==="daftar";
-  const content=`<h1>${isReg?"Buat akun samaran":"Masuk"}</h1><div class="subtitle">${isReg?"Tanpa email, tanpa nama asli":"Gunakan username samaranmu"}</div>
+  const content=`<h1>${isReg?"Buat akun samaran":"Masuk"}</h1><div class="subtitle">${isReg?"Email opsional, tanpa nama asli":"Username samaran atau email terverifikasi"}</div>
 ${error?`<div class="error">${esc(error)}</div>`:""}
 ${oauthButtons(env)}
-${isReg?`<div class="notice">Pilih username yang tidak terhubung dengan identitas aslimu. Kode pemulihan akan ditampilkan <strong>sekali</strong> setelah pendaftaran; simpan baik-baik karena email pemulihan tidak ada.</div>`:""}
+${isReg?`<div class="notice">Pilih username yang tidak terhubung dengan identitas aslimu. Kode pemulihan akan ditampilkan <strong>sekali</strong> setelah pendaftaran; simpan baik-baik Email opsional bisa ditambah untuk login dan reset kata sandi.</div>`:""}
 <form method="post" action="/${mode}">
-<div class="field"><label>Username samaran</label><input type="text" name="username" pattern="[A-Za-z0-9_]{3,30}" required autocomplete="username"></div>
+<div class="field"><label>${isReg?"Username samaran":"Username samaran atau email"}</label><input type="text" name="username" ${isReg?'pattern="[A-Za-z0-9_]{3,30}"':""} required autocomplete="username"></div>
+${isReg?`<div class="field"><label>Email (opsional, untuk login & reset kata sandi)</label><input type="email" name="email" autocomplete="email"></div>`:""}
 <div class="field"><label>Kata sandi</label><input type="password" name="password" minlength="10" required autocomplete="${isReg?"new-password":"current-password"}"></div>
 ${isReg?`<div class="field"><label>Kode klaim admin (khusus pemilik situs, boleh kosong)</label><input type="password" name="admin_claim" autocomplete="off"></div>`:""}
 <button class="btn">${isReg?"Buat akun":"Masuk"}</button></form>
@@ -744,6 +784,17 @@ ${mine.map(a=>`<tr><td><a href="/artikel/${esc(a.slug)}">${esc(a.title)}</a></td
 <div class="oauth">${["google","github"].map(pr=>oauthReady(env,pr)
   ? `<a href="/auth/${pr}?link=1"><span class="mark">${OAUTH[pr].mark}</span> Hubungkan ${OAUTH[pr].label}</a>`
   : `<span class="disabled"><span class="mark">${OAUTH[pr].mark}</span> ${OAUTH[pr].label} (belum aktif)</span>`).join("")}</div>
+<h2>Email login & reset kata sandi</h2>
+${user.email_verified_at?`<p class="meta">Email terverifikasi terhubung: <strong>${maskEmail(await decryptEmail(env,user.email_enc))}</strong>. Email tidak ditampilkan publik. Kamu bisa masuk memakai email ini dan meminta kode reset sekali pakai lewat halaman lupa kata sandi.</p>
+<form method="post" action="/email/hapus"><input type="hidden" name="csrf" value="${esc(user.csrf)}"><button class="plain">Hapus email dari akun</button></form>`
+:`<p class="meta">Email bersifat opsional dan tidak ditampilkan publik. Setelah terverifikasi, email bisa dipakai untuk masuk dan reset kata sandi dengan kode sekali pakai.</p>`}
+${emailReady(env)?`<form method="post" action="/email"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
+<div class="field"><label>${user.email_verified_at?"Ganti email":"Tambah email"}</label><input type="email" name="email" required autocomplete="email"></div>
+<button class="plain">Kirim kode verifikasi</button></form>
+<form method="post" action="/email/verifikasi"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
+<div class="field"><label>Kode verifikasi dari email</label><input type="text" name="code" inputmode="numeric" pattern="[0-9]{8}" required autocomplete="one-time-code"></div>
+<button class="btn">Verifikasi email</button></form>`
+:`<p class="meta">Pengiriman email belum aktif karena pemilik situs belum memasang Resend.</p>`}
 <h2>Kode pemulihan</h2>
 <p class="meta">Kode pemulihan dipakai di halaman <a href="/lupa-password">lupa kata sandi</a>. Membuat kode baru membatalkan kode lama.</p>
 <form method="post" action="/kode-pemulihan"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
@@ -781,7 +832,7 @@ ${a?"":`<div class="notice"><strong>Impor dari file:</strong> unggah .md, .txt, 
 <div class="field"><label>Format isi</label><select name="format">
 <option value="markdown" ${a?.format!=="html"?"selected":""}>Markdown / teks (aman, dirender server)</option>
 <option value="html" ${a?.format==="html"?"selected":""}>HTML + CSS + JavaScript (sandbox terisolasi)</option></select>
-<div class="meta">Mode HTML menjalankan kode hanya di iframe sandbox tanpa akses sesi/cookie/jaringan. Three.js didukung lewat satu CDN resmi cdnjs 0.160.0 (lihat panduan Three.js); script eksternal lain ditolak. Gambar wajib berupa link image https:// dengan teks alternatif; baca <a href="/artikel/aturan-artikel-azaelve">aturan artikel</a> dan <a href="/artikel/cara-membuat-link-image-dengan-website-publik">panduan link image</a>.</div></div>
+<div class="meta">Mode HTML menjalankan kode hanya di iframe sandbox tanpa akses sesi/cookie/jaringan. Semua script eksternal, termasuk Three.js, ditolak; tulis JavaScript inline. Gambar wajib berupa link image https:// dengan teks alternatif; baca <a href="/artikel/aturan-artikel-azaelve">aturan artikel</a> dan <a href="/artikel/cara-membuat-link-image-dengan-website-publik">panduan link image</a>.</div></div>
 <div class="field"><label>Isi artikel</label><textarea name="body" rows="24" maxlength="60000" required placeholder="Tulis ringkasan pembuka…&#10;&#10;## Bagian pertama&#10;Isi…">${esc(a?.body||"")}</textarea></div>
 <div class="field"><label class="check"><input type="checkbox" name="anonymous" value="1" ${a?.anonymous?"checked":""}> Terbitkan sebagai Anonim (username tidak ditampilkan)</label></div>
 <div class="field"><label>Status</label><select name="status"><option value="published" ${a?.status==="published"?"selected":""}>Publik</option><option value="draft" ${a?.status==="draft"?"selected":""}>Draf</option></select></div>
@@ -832,7 +883,7 @@ export default {
         if(path==="/auth/google/callback")return oauthCallback(env,"google",url,req,user);
         if(path==="/auth/github/callback")return oauthCallback(env,"github",url,req,user);
         if(path==="/auth/selesai")return user?redirect("/dashboard"):oauthFinishPage(env,req,user);
-        if(path==="/lupa-password")return user?redirect("/dashboard"):forgotPage(user);
+        if(path==="/lupa-password")return user?redirect("/dashboard"):forgotPage(env,user);
         if(path==="/masuk")return user?redirect("/dashboard"):authPage(env,user,"masuk");
         if(path==="/daftar")return user?redirect("/dashboard"):authPage(env,user,"daftar");
         if(path==="/dashboard")return dashboardPage(env,user);
@@ -848,7 +899,7 @@ export default {
           <ul>${authors.map(a=>`<li><a href="/penulis/${esc(a.username)}">${esc(a.username)}</a> — ${esc(a.bio||"")}</li>`).join("")||"<li>Belum mengikuti siapa pun.</li>"}</ul>
           <h2>Artikel terbaru dari mereka</h2>${articleList(r)}`}));}
         if(path==="/privasi")return html(layout({title:"Privasi",user,content:`<h1>Kebijakan privasi Azaelve</h1><div class="subtitle">Ditulis apa adanya, termasuk batasnya</div>
-<h2>Data yang dikumpulkan</h2><ul><li>Username samaran, hash kata sandi (PBKDF2), hash kode pemulihan, bio yang kamu tulis.</li>
+<h2>Data yang dikumpulkan</h2><ul><li>Username samaran, hash kata sandi (PBKDF2), hash kode pemulihan, bio yang kamu tulis, dan bila kamu menambahkannya: email terenkripsi untuk login/reset (tidak ditampilkan publik).</li>
 <li>Artikel, draf, bookmark, follow, dan laporan yang kamu buat.</li><li>Sesi login (hash token) agar kamu tetap masuk.</li><li>Bila kamu menghubungkan Google/GitHub: hash ID akun penyedia saja, tanpa email dan tanpa nama asli.</li></ul>
 <h2>Data yang tidak dikumpulkan aplikasi</h2><ul><li>Nama asli, email, nomor telepon — tidak diminta.</li>
 <li>Alamat IP pembaca/penulis — tidak disimpan aplikasi.</li><li>Analitik, iklan, dan pelacak pihak ketiga — tidak dipasang.</li></ul>
@@ -879,32 +930,74 @@ export default {
           if(exists)return authPage(env,user,"daftar","Username sudah dipakai. Pilih nama samaran lain.");
           const salt=randToken(16),recovery=randToken(18);
           const role=await adminClaimRole(env,String(form.get("admin_claim")||""));
+          if(username.toLowerCase()==="azaelve"&&role!=="admin")return authPage(env,user,"daftar","Username Azaelve direservasi untuk pemilik situs. Isi kode klaim admin yang benar untuk memakainya.");
           const res=await env.DB.prepare("INSERT INTO users(username,pass_hash,salt,recovery_hash,role,created_at) VALUES(?,?,?,?,?,?)")
             .bind(username,await hashPass(password,salt),salt,await sha256(recovery),role,now()).run();
           await consumeAdminClaim(env,role);
+          const regEmail=normEmail(form.get("email"));
+          let emailNote="";
+          if(regEmail){
+            if(!validEmail(regEmail))emailNote="Email yang dimasukkan tidak valid, jadi tidak disimpan. Kamu bisa menambah email dari dashboard.";
+            else if(!emailReady(env))emailNote="Pengiriman email belum aktif, jadi email belum disimpan. Tambahkan lagi dari dashboard setelah aktif.";
+            else{
+              const taken=await env.DB.prepare("SELECT id FROM users WHERE email_hash=?").bind(await sha256(regEmail)).first();
+              if(taken)emailNote="Email itu sudah terhubung ke akun lain, jadi tidak disimpan.";
+              else{
+                await env.DB.prepare("UPDATE users SET pending_email_hash=?,pending_email_enc=? WHERE id=?")
+                  .bind(await sha256(regEmail),await encryptEmail(env,regEmail),res.meta.last_row_id).run();
+                emailNote=await issueEmailCode(env,res.meta.last_row_id,regEmail,"verify")
+                  ?"Kode verifikasi email sudah dikirim. Masukkan kode itu di dashboard agar email bisa dipakai login dan reset kata sandi."
+                  :"Kode verifikasi gagal dikirim. Coba tambah email lagi dari dashboard.";
+              }
+            }
+          }
           const cookie=await makeSession(env,res.meta.last_row_id);
           const content=`<h1>Akun ${esc(username)} dibuat</h1><div class="subtitle">Simpan kode pemulihan ini sekarang</div>
 <div class="warn notice"><strong>Kode pemulihan (ditampilkan sekali):</strong><br><code style="font-size:18px">${esc(recovery)}</code><br>
-Tanpa email, kode ini satu-satunya jalan pemulihan akun. Jangan bagikan ke siapa pun.</div>
+Simpan kode ini juga bila kamu memakai email. Jangan bagikan ke siapa pun.</div>${emailNote?`<div class="notice">${esc(emailNote)}</div>`:""}
 <p><a href="/tulis">Tulis artikel pertama</a> · <a href="/dashboard">Ke dashboard</a></p>`;
           return html(layout({title:"Akun dibuat",user:{username,csrf:""},content}),200,{"set-cookie":cookie});
         }
         if(path==="/masuk"){
           const username=String(form.get("username")||"").trim(),password=String(form.get("password")||"");
           if(!(await rateLimit(env,`login:${username.toLowerCase()}`,10,900)))return authPage(env,user,"masuk","Terlalu banyak percobaan masuk. Tunggu 15 menit.");
-          const row=await env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE").bind(username).first();
-          if(!row||row.banned||!timingEq(await hashPass(password,row.salt),row.pass_hash))return authPage(env,user,"masuk","Username atau kata sandi salah.");
+          const row=username.includes("@")
+            ? await env.DB.prepare("SELECT * FROM users WHERE email_hash=? AND email_verified_at IS NOT NULL").bind(await sha256(normEmail(username))).first()
+            : await env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE").bind(username).first();
+          if(!row||row.banned||!timingEq(await hashPass(password,row.salt),row.pass_hash))return authPage(env,user,"masuk","Username/email atau kata sandi salah.");
+          return redirect("/dashboard",{"set-cookie":await makeSession(env,row.id)});
+        }
+        if(path==="/lupa-password/email"){
+          const email=normEmail(form.get("email"));
+          const generic="Bila email itu terverifikasi dan terhubung ke akun, kode reset sekali pakai sudah dikirim. Kode berlaku 10 menit.";
+          if(!emailReady(env))return forgotPage(env,user,"Reset lewat email belum aktif.");
+          if(validEmail(email)&&await rateLimit(env,`emailreset:${await sha256(email)}`,5,900)){
+            const row=await env.DB.prepare("SELECT * FROM users WHERE email_hash=? AND email_verified_at IS NOT NULL AND banned=0").bind(await sha256(email)).first();
+            if(row)await issueEmailCode(env,row.id,email,"reset");
+          }
+          return forgotPage(env,user,"",generic);
+        }
+        if(path==="/lupa-password/kode"){
+          const email=normEmail(form.get("email")),code=String(form.get("code")||"").trim(),password=String(form.get("password")||"");
+          if(password.length<10)return forgotPage(env,user,"Kata sandi baru minimal 10 karakter.");
+          if(!(await rateLimit(env,`emailresetcode:${await sha256(email)}`,10,900)))return forgotPage(env,user,"Terlalu banyak percobaan. Tunggu 15 menit.");
+          const row=validEmail(email)?await env.DB.prepare("SELECT * FROM users WHERE email_hash=? AND email_verified_at IS NOT NULL").bind(await sha256(email)).first():null;
+          if(!row||row.banned||!(await checkEmailCode(env,row.id,"reset",code)))
+            return forgotPage(env,user,"Email atau kode reset salah, kedaluwarsa, atau sudah dipakai.");
+          const salt=randToken(16);
+          await env.DB.prepare("UPDATE users SET pass_hash=?,salt=? WHERE id=?").bind(await hashPass(password,salt),salt,row.id).run();
+          await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(row.id).run();
           return redirect("/dashboard",{"set-cookie":await makeSession(env,row.id)});
         }
         if(path==="/lupa-password"){
           const username=String(form.get("username")||"").trim();
           const recovery=String(form.get("recovery")||"").trim();
           const password=String(form.get("password")||"");
-          if(password.length<10)return forgotPage(user,"Kata sandi baru minimal 10 karakter.");
-          if(!(await rateLimit(env,`recover:${username.toLowerCase()}`,5,900)))return forgotPage(user,"Terlalu banyak percobaan pemulihan. Tunggu 15 menit.");
+          if(password.length<10)return forgotPage(env,user,"Kata sandi baru minimal 10 karakter.");
+          if(!(await rateLimit(env,`recover:${username.toLowerCase()}`,5,900)))return forgotPage(env,user,"Terlalu banyak percobaan pemulihan. Tunggu 15 menit.");
           const row=await env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE").bind(username).first();
           if(!row||row.banned||!row.recovery_hash||!timingEq(await sha256(recovery),row.recovery_hash))
-            return forgotPage(user,"Username atau kode pemulihan salah.");
+            return forgotPage(env,user,"Username atau kode pemulihan salah.");
           const salt=randToken(16),newRecovery=randToken(18);
           await env.DB.prepare("UPDATE users SET pass_hash=?,salt=?,recovery_hash=? WHERE id=?")
             .bind(await hashPass(password,salt),salt,await sha256(newRecovery),row.id).run();
@@ -927,6 +1020,7 @@ Kode lama sudah tidak berlaku. Semua sesi login lama telah dikeluarkan.</div>
           if(exists)return oauthFinishPage(env,req,user,"Username sudah dipakai. Pilih nama samaran lain.");
           const salt=randToken(16),recovery=randToken(18);
           const role=await adminClaimRole(env,String(form.get("admin_claim")||""));
+          if(username.toLowerCase()==="azaelve"&&role!=="admin")return oauthFinishPage(env,req,user,"Username Azaelve direservasi untuk pemilik situs. Isi kode klaim admin yang benar untuk memakainya.");
           const res=await env.DB.prepare("INSERT INTO users(username,pass_hash,salt,recovery_hash,role,created_at) VALUES(?,?,?,?,?,?)")
             .bind(username,await hashPass(password||randToken(32),salt),salt,await sha256(recovery),role,now()).run();
           await env.DB.prepare("INSERT INTO oauth_accounts(provider,provider_id_hash,user_id,created_at) VALUES(?,?,?,?)")
@@ -945,6 +1039,32 @@ Kode ini untuk halaman lupa kata sandi. Jangan bagikan ke siapa pun.</div>
         }
         if(!user)return redirect("/masuk");
         if(!needCsrf())return html(layout({title:"Ditolak",user,content:"<h1>Permintaan ditolak</h1><p>Token keamanan tidak cocok. Muat ulang halaman dan coba lagi.</p>"}),403);
+        if(path==="/email"){
+          if(!emailReady(env))return html(layout({title:"Email belum aktif",user,content:"<h1>Email belum aktif</h1><p>Pemilik situs belum memasang Resend.</p><p><a href='/dashboard'>Dashboard</a></p>"}),503);
+          const email=normEmail(form.get("email"));
+          if(!validEmail(email))return html(layout({title:"Email tidak valid",user,content:"<h1>Email tidak valid</h1><p><a href='/dashboard'>Kembali</a></p>"}),400);
+          if(!(await rateLimit(env,`emailverify:${user.id}`,5,900)))return html(layout({title:"Terlalu banyak percobaan",user,content:"<h1>Terlalu banyak percobaan</h1><p>Tunggu 15 menit.</p>"}),429);
+          const taken=await env.DB.prepare("SELECT id FROM users WHERE email_hash=? AND id<>?").bind(await sha256(email),user.id).first();
+          if(taken)return html(layout({title:"Email sudah dipakai",user,content:"<h1>Email sudah terhubung ke akun lain</h1><p><a href='/dashboard'>Kembali</a></p>"}),400);
+          await env.DB.prepare("UPDATE users SET pending_email_hash=?,pending_email_enc=? WHERE id=?")
+            .bind(await sha256(email),await encryptEmail(env,email),user.id).run();
+          const sent=await issueEmailCode(env,user.id,email,"verify");
+          return html(layout({title:"Kode verifikasi email",user,content:`<h1>${sent?"Kode verifikasi dikirim":"Kode gagal dikirim"}</h1><p>${sent?"Periksa email kamu, lalu masukkan kode 8 digit di dashboard. Kode berlaku 10 menit dan hanya sekali pakai.":"Coba lagi nanti atau periksa konfigurasi Resend pemilik situs."}</p><p><a href="/dashboard">Ke dashboard</a></p>`}),sent?200:502);
+        }
+        if(path==="/email/verifikasi"){
+          const row=await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(user.id).first();
+          if(!row.pending_email_hash||!(await checkEmailCode(env,user.id,"verify",form.get("code"))))
+            return html(layout({title:"Kode salah",user,content:"<h1>Kode verifikasi salah, kedaluwarsa, atau sudah dipakai</h1><p><a href='/dashboard'>Kembali ke dashboard</a></p>"}),400);
+          const taken=await env.DB.prepare("SELECT id FROM users WHERE email_hash=? AND id<>?").bind(row.pending_email_hash,user.id).first();
+          if(taken)return html(layout({title:"Email sudah dipakai",user,content:"<h1>Email sudah terhubung ke akun lain</h1>"}),400);
+          await env.DB.prepare("UPDATE users SET email_hash=pending_email_hash,email_enc=pending_email_enc,email_verified_at=?,pending_email_hash=NULL,pending_email_enc=NULL WHERE id=?").bind(now(),user.id).run();
+          return redirect("/dashboard");
+        }
+        if(path==="/email/hapus"){
+          await env.DB.prepare("UPDATE users SET email_hash=NULL,email_enc=NULL,email_verified_at=NULL,pending_email_hash=NULL,pending_email_enc=NULL WHERE id=?").bind(user.id).run();
+          await env.DB.prepare("DELETE FROM email_codes WHERE user_id=?").bind(user.id).run();
+          return redirect("/dashboard");
+        }
         if(path==="/keluar"){
           const cookie=req.headers.get("cookie")||"";const m=cookie.match(/zl_session=([^;]+)/);
           if(m)await env.DB.prepare("DELETE FROM sessions WHERE token_hash=?").bind(await sha256(decodeURIComponent(m[1]))).run();
@@ -1069,6 +1189,7 @@ Kode ini untuk halaman lupa kata sandi. Jangan bagikan ke siapa pun.</div>
           await env.DB.prepare("DELETE FROM articles WHERE author_id=?").bind(user.id).run();
           await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id).run();
           await env.DB.prepare("DELETE FROM oauth_accounts WHERE user_id=?").bind(user.id).run();
+          await env.DB.prepare("DELETE FROM email_codes WHERE user_id=?").bind(user.id).run();
           await env.DB.prepare("DELETE FROM users WHERE id=?").bind(user.id).run();
           return redirect("/",{"set-cookie":"zl_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"});
         }
