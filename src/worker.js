@@ -68,7 +68,10 @@ async function ensureDB(env){
 `CREATE INDEX IF NOT EXISTS idx_articles_author ON articles(author_id,status)`,
 `CREATE INDEX IF NOT EXISTS idx_articles_hub ON articles(hub_slug,status)`,
 `CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL,body TEXT NOT NULL,created_at INTEGER NOT NULL)`,
-`CREATE INDEX IF NOT EXISTS idx_chat_created ON chat_messages(created_at DESC)`];
+`CREATE INDEX IF NOT EXISTS idx_chat_created ON chat_messages(created_at DESC)`,
+`CREATE TABLE IF NOT EXISTS oauth_accounts(provider TEXT NOT NULL,provider_id_hash TEXT NOT NULL,user_id INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(provider,provider_id_hash))`,
+`CREATE TABLE IF NOT EXISTS oauth_pending(token_hash TEXT PRIMARY KEY,provider TEXT NOT NULL,provider_id_hash TEXT NOT NULL,suggested TEXT DEFAULT '',link_user_id INTEGER,expires_at INTEGER NOT NULL)`,
+`CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)`];
     for(const s of stmts) await env.DB.prepare(s).run();
     const cols=(await env.DB.prepare("PRAGMA table_info(users)").all()).results.map(c=>c.name);
     for(const [col,def] of [["display_name","TEXT DEFAULT ''"],["website","TEXT DEFAULT ''"],["location","TEXT DEFAULT ''"]])
@@ -155,6 +158,130 @@ async function currentUser(req,env){
   if(!row||row.banned)return null;
   return row;
 }
+
+const OAUTH={
+  google:{label:"Google",mark:"G",idEnv:"GOOGLE_CLIENT_ID",secretEnv:"GOOGLE_CLIENT_SECRET",
+    authUrl:"https://accounts.google.com/o/oauth2/v2/auth",tokenUrl:"https://oauth2.googleapis.com/token",
+    userUrl:"https://openidconnect.googleapis.com/v1/userinfo",scope:"openid"},
+  github:{label:"GitHub",mark:"GH",idEnv:"GITHUB_CLIENT_ID",secretEnv:"GITHUB_CLIENT_SECRET",
+    authUrl:"https://github.com/login/oauth/authorize",tokenUrl:"https://github.com/login/oauth/access_token",
+    userUrl:"https://api.github.com/user",scope:"read:user"}
+};
+const oauthReady=(env,provider)=>!!(env[OAUTH[provider].idEnv]&&env[OAUTH[provider].secretEnv]);
+function oauthButtons(env){
+  const btn=provider=>{
+    const o=OAUTH[provider];
+    return oauthReady(env,provider)
+      ? `<a href="/auth/${provider}"><span class="mark">${o.mark}</span> Lanjut dengan ${o.label}</a>`
+      : `<span class="disabled" title="Pemilik situs belum mengaktifkan login ${o.label}"><span class="mark">${o.mark}</span> ${o.label} (belum aktif)</span>`;
+  };
+  return `<div class="oauth">${btn("google")}${btn("github")}</div>
+<p class="meta">Login Google/GitHub hanya dipakai untuk membuktikan akunmu. Zlapors tidak menyimpan email atau nama aslimu; kamu tetap memilih username samaran.</p>
+<div class="orline">atau dengan username samaran</div>`;
+}
+async function adminClaimRole(env,claim){
+  if(!claim||!env.ADMIN_CLAIM_HASH)return "author";
+  if(!timingEq(await sha256(claim),env.ADMIN_CLAIM_HASH))return "author";
+  const used=await env.DB.prepare("SELECT value FROM settings WHERE key='admin_claim_used'").first();
+  return used?"author":"admin";
+}
+async function consumeAdminClaim(env,role){
+  if(role==="admin")
+    await env.DB.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('admin_claim_used',?)").bind(String(now())).run();
+}
+function cookieVal(req,name){
+  const m=(req.headers.get("cookie")||"").match(new RegExp("(?:^|;\\s*)"+name+"=([^;]+)"));
+  return m?decodeURIComponent(m[1]):"";
+}
+async function oauthStart(env,provider,url,user){
+  const o=OAUTH[provider];
+  if(!oauthReady(env,provider))
+    return html(layout({title:`Login ${o.label} belum aktif`,user,content:`<h1>Login ${o.label} belum aktif</h1>
+<p>Pemilik situs belum memasang kredensial aplikasi ${o.label}, jadi tombol ini belum bisa dipakai. Masuk dengan username samaran tetap bisa.</p>
+<p><a href="/masuk">Masuk</a> · <a href="/daftar">Buat akun samaran</a></p>`}),503);
+  const state=randToken(24);
+  const verifier=randToken(32);
+  const challenge=b64u(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(verifier)));
+  const link=user&&url.searchParams.get("link")==="1"?"1":"0";
+  const params=new URLSearchParams({client_id:env[o.idEnv],redirect_uri:`${url.origin}/auth/${provider}/callback`,
+    response_type:"code",scope:o.scope,state});
+  if(provider==="google"){params.set("code_challenge",challenge);params.set("code_challenge_method","S256");params.set("prompt","select_account");}
+  const cookie=`zl_oauth=${encodeURIComponent(state+"."+verifier+"."+link)}; Path=/auth; HttpOnly; Secure; SameSite=Lax; Max-Age=600`;
+  return redirect(`${o.authUrl}?${params}`,{"set-cookie":cookie});
+}
+async function oauthCallback(env,provider,url,req,user){
+  const o=OAUTH[provider];
+  const fail=msg=>html(layout({title:"Login gagal",user,content:`<h1>Login ${o.label} gagal</h1><p>${esc(msg)}</p><p><a href="/masuk">Coba masuk lagi</a></p>`}),400,
+    {"set-cookie":"zl_oauth=; Path=/auth; HttpOnly; Secure; SameSite=Lax; Max-Age=0"});
+  if(!oauthReady(env,provider))return fail("Login ini belum diaktifkan pemilik situs.");
+  const code=url.searchParams.get("code")||"",state=url.searchParams.get("state")||"";
+  const [savedState,verifier,link]=cookieVal(req,"zl_oauth").split(".");
+  if(!code||!state||!savedState||!timingEq(state,savedState))return fail("Sesi login kedaluwarsa atau tidak cocok. Ulangi dari halaman masuk.");
+  const body=new URLSearchParams({client_id:env[o.idEnv],client_secret:env[o.secretEnv],code,
+    redirect_uri:`${url.origin}/auth/${provider}/callback`,grant_type:"authorization_code"});
+  if(provider==="google")body.set("code_verifier",verifier||"");
+  const tokenRes=await fetch(o.tokenUrl,{method:"POST",headers:{accept:"application/json","content-type":"application/x-www-form-urlencoded","user-agent":"Zlapors"},body});
+  const token=await tokenRes.json().catch(()=>({}));
+  if(!tokenRes.ok||!token.access_token)return fail("Kode login ditolak penyedia. Ulangi dari halaman masuk.");
+  const userRes=await fetch(o.userUrl,{headers:{authorization:`Bearer ${token.access_token}`,accept:"application/json","user-agent":"Zlapors"}});
+  const profile=await userRes.json().catch(()=>({}));
+  const providerId=provider==="google"?profile.sub:profile.id;
+  if(!userRes.ok||!providerId)return fail("Profil penyedia tidak bisa dibaca. Ulangi dari halaman masuk.");
+  const idHash=await sha256(`${provider}:${providerId}`);
+  const clear={"set-cookie":"zl_oauth=; Path=/auth; HttpOnly; Secure; SameSite=Lax; Max-Age=0"};
+  // Hubungkan ke akun yang sedang login
+  if(link==="1"&&user){
+    const taken=await env.DB.prepare("SELECT user_id FROM oauth_accounts WHERE provider=? AND provider_id_hash=?").bind(provider,idHash).first();
+    if(taken&&taken.user_id!==user.id)return fail(`Akun ${o.label} ini sudah terhubung ke akun Zlapors lain.`);
+    await env.DB.prepare("INSERT OR IGNORE INTO oauth_accounts(provider,provider_id_hash,user_id,created_at) VALUES(?,?,?,?)")
+      .bind(provider,idHash,user.id,now()).run();
+    return redirect("/dashboard",clear);
+  }
+  const linked=await env.DB.prepare("SELECT u.* FROM oauth_accounts oa JOIN users u ON u.id=oa.user_id WHERE oa.provider=? AND oa.provider_id_hash=?")
+    .bind(provider,idHash).first();
+  if(linked){
+    if(linked.banned)return fail("Akun ini diblokir.");
+    const session=await makeSession(env,linked.id);
+    return new Response(null,{status:303,headers:{location:"/dashboard","set-cookie":[clear["set-cookie"],session]}});
+  }
+  // Akun baru: pilih username samaran dulu, jangan pakai nama/email penyedia.
+  const pending=randToken(24);
+  const suggested=provider==="github"?String(profile.login||"").replace(/[^A-Za-z0-9_]/g,"_").slice(0,30):"";
+  await env.DB.prepare("INSERT INTO oauth_pending(token_hash,provider,provider_id_hash,suggested,expires_at) VALUES(?,?,?,?,?)")
+    .bind(await sha256(pending),provider,idHash,suggested,now()+900).run();
+  return new Response(null,{status:303,headers:{location:"/auth/selesai",
+    "set-cookie":[clear["set-cookie"],`zl_oauth_pending=${encodeURIComponent(pending)}; Path=/auth; HttpOnly; Secure; SameSite=Lax; Max-Age=900`]}});
+}
+async function oauthFinishPage(env,req,user,error=""){
+  const pending=cookieVal(req,"zl_oauth_pending");
+  const row=pending?await env.DB.prepare("SELECT * FROM oauth_pending WHERE token_hash=? AND expires_at>?").bind(await sha256(pending),now()).first():null;
+  if(!row)return html(layout({title:"Sesi login kedaluwarsa",user,content:`<h1>Sesi login kedaluwarsa</h1><p>Ulangi login Google/GitHub dari halaman masuk.</p><p><a href="/masuk">Masuk</a></p>`}),400);
+  const o=OAUTH[row.provider];
+  const content=`<h1>Pilih username samaran</h1><div class="subtitle">Langkah terakhir login ${o.label}</div>
+${error?`<div class="error">${esc(error)}</div>`:""}
+<div class="notice">Akun ${o.label} kamu terverifikasi. Zlapors tidak menyimpan email atau nama aslimu.
+Pilih username samaran untuk tampil publik — boleh berbeda dari nama akun ${o.label} kamu.</div>
+<form method="post" action="/auth/selesai">
+<div class="field"><label>Username samaran</label><input type="text" name="username" pattern="[A-Za-z0-9_]{3,30}" required value="${esc(row.suggested||"")}" autocomplete="username"></div>
+<div class="field"><label>Kata sandi (opsional, untuk masuk tanpa ${o.label})</label><input type="password" name="password" minlength="10" autocomplete="new-password"></div>
+<div class="field"><label>Kode klaim admin (khusus pemilik situs, boleh kosong)</label><input type="password" name="admin_claim" autocomplete="off"></div>
+<button class="btn">Buat akun dan masuk</button></form>`;
+  return html(layout({title:"Pilih username samaran",user,content}),error?400:200);
+}
+function forgotPage(user,error=""){
+  const content=`<h1>Lupa kata sandi</h1><div class="subtitle">Pulihkan akun dengan kode pemulihan</div>
+${error?`<div class="error">${esc(error)}</div>`:""}
+<div class="notice">Masukkan username samaran dan <strong>kode pemulihan</strong> yang ditampilkan sekali saat kamu mendaftar.
+Setelah berhasil, kode pemulihan lama tidak berlaku dan kamu menerima kode baru. Semua sesi login lama dikeluarkan.</div>
+<form method="post" action="/lupa-password">
+<div class="field"><label>Username samaran</label><input type="text" name="username" pattern="[A-Za-z0-9_]{3,30}" required autocomplete="username"></div>
+<div class="field"><label>Kode pemulihan</label><input type="text" name="recovery" required autocomplete="off" spellcheck="false"></div>
+<div class="field"><label>Kata sandi baru</label><input type="password" name="password" minlength="10" required autocomplete="new-password"></div>
+<button class="btn">Atur kata sandi baru</button></form>
+<p>Ingat kata sandimu? <a href="/masuk">Masuk</a> · Belum punya akun? <a href="/daftar">Buat akun samaran</a></p>
+<p class="meta">Tanpa kode pemulihan, akun pseudonim tidak bisa dipulihkan — itu konsekuensi tidak adanya email.</p>`;
+  return html(layout({title:"Lupa kata sandi",user,content}),error?400:200);
+}
 function layout({title,user,content,sidebarExtra="",desc="Zlapors — artikel publik pseudonim yang mengutamakan privasi penulis dan mudah dicari pembaca."}){
   const auth=user?`<a href="/dashboard">${esc(user.username)}</a> · <a href="/tulis">Tulis artikel</a> · <form class="inline" method="post" action="/keluar"><input type="hidden" name="csrf" value="${esc(user.csrf)}"><button class="linkbtn">Keluar</button></form>`
     :`<a href="/masuk">Masuk</a> · <a href="/daftar">Buat akun</a>`;
@@ -162,43 +289,176 @@ function layout({title,user,content,sidebarExtra="",desc="Zlapors — artikel pu
 <title>${esc(title)} — Zlapors</title><meta name="description" content="${esc(desc)}">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='white'/%3E%3Ctext x='50' y='72' font-size='72' text-anchor='middle' font-family='Georgia'%3EZ%3C/text%3E%3C/svg%3E">
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f6f6f6;color:#202122;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.65}
-a{color:#3366cc;text-decoration:none}a:hover{text-decoration:underline}a:visited{color:#795cb2}
-.topbar{background:#fff;border-bottom:1px solid #a7d7f9;padding:8px 16px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
-.logo{font-family:Georgia,'Times New Roman',serif;font-size:28px;color:#000}.logo:hover{text-decoration:none}.tagline{font-size:12px;color:#54595d}
-.searchbox{flex:1;min-width:220px;display:flex}.searchbox input{flex:1;padding:7px 10px;border:1px solid #a2a9b1;border-right:0;font-size:15px}.searchbox button{padding:7px 14px;border:1px solid #a2a9b1;background:#f8f9fa;cursor:pointer}
-.personal{font-size:13px;white-space:nowrap}.inline{display:inline}.linkbtn{background:none;border:0;color:#3366cc;cursor:pointer;font:inherit;padding:0}.linkbtn:hover{text-decoration:underline}
-.wrap{display:flex;max-width:1400px;margin:0 auto;align-items:flex-start}
-.sidebar{width:176px;flex:none;padding:18px 14px;font-size:13px}.sidebar h3{font-size:12px;color:#54595d;border-bottom:1px solid #c8ccd1;padding-bottom:3px;margin:16px 0 6px;font-weight:normal}
-.sidebar ul{list-style:none;margin:0;padding:0}.sidebar li{margin:3px 0}
-.main{flex:1;min-width:0;background:#fff;border:1px solid #a7d7f9;border-top:0;padding:22px 30px 40px;min-height:80vh}
-h1{font-family:Georgia,'Times New Roman',serif;font-weight:normal;font-size:30px;border-bottom:1px solid #a2a9b1;padding-bottom:6px;margin:0 0 6px;line-height:1.25}
-h2{font-family:Georgia,serif;font-weight:normal;font-size:22px;border-bottom:1px solid #a2a9b1;padding-bottom:3px;margin:28px 0 10px}
-h3{font-size:17px;margin:22px 0 8px}h4{font-size:15px;margin:18px 0 6px}
-.subtitle{font-size:13px;color:#54595d;margin-bottom:14px}.editlink{font-family:sans-serif;font-size:12px;margin-left:10px}
-.infobox{float:right;width:280px;border:1px solid #a2a9b1;background:#f8f9fa;margin:0 0 16px 20px;font-size:13px}
-.infobox th{background:#eaecf0;text-align:center;padding:6px;font-family:Georgia,serif;font-size:16px}
-.infobox td{padding:4px 8px;vertical-align:top}.infobox td:first-child{font-weight:bold;width:42%}
-.toc{display:inline-block;border:1px solid #a2a9b1;background:#f8f9fa;padding:10px 18px 10px 14px;margin:10px 0 16px;font-size:14px}
-.toc-title{text-align:center;font-weight:bold}.toc ol{margin:6px 0;padding-left:22px}.toc-l3{margin-left:16px}.toc-l4{margin-left:32px}
-.article-list{list-style:none;padding:0}.article-list li{border-bottom:1px solid #eaecf0;padding:12px 0}
-.article-list .t{font-size:18px}.meta{font-size:13px;color:#54595d}
-.catlinks{border:1px solid #a2a9b1;background:#f8f9fa;padding:7px 12px;margin-top:30px;font-size:13px;clear:both}
-.notice{border:1px solid #a7d7f9;background:#eaf3ff;padding:10px 14px;margin:14px 0}.warn{border-color:#fc3;background:#fef6e7}
-.error{border:1px solid #d33;background:#fee7e6;padding:10px 14px;margin:14px 0}
-form .field{margin:12px 0}label{display:block;font-weight:bold;margin-bottom:3px}input[type=text],input[type=password],textarea,select{width:100%;max-width:640px;padding:8px;border:1px solid #a2a9b1;font:inherit;background:#fff}
-textarea{max-width:100%}button.btn{background:#3366cc;color:#fff;border:1px solid #2a4b8d;padding:8px 18px;cursor:pointer;font:inherit}button.btn:hover{background:#447ff5}
-button.plain{background:#f8f9fa;border:1px solid #a2a9b1;padding:6px 14px;cursor:pointer;font:inherit}
-table.wikitable{border-collapse:collapse;margin:12px 0}table.wikitable th,table.wikitable td{border:1px solid #a2a9b1;padding:6px 10px;text-align:left}table.wikitable th{background:#eaecf0}
-.columns{columns:2;column-gap:40px}@media(max-width:760px){.sidebar{display:none}.main{padding:16px}.infobox{float:none;width:100%;margin:0 0 14px}.columns{columns:1}}
-.footer{max-width:1400px;margin:0 auto;padding:16px 30px;font-size:12px;color:#54595d}
-code{background:#f8f9fa;border:1px solid #eaecf0;padding:0 4px}pre{background:#f8f9fa;border:1px solid #eaecf0;padding:12px;overflow:auto}
-blockquote{border-left:3px solid #c8ccd1;margin-left:0;padding-left:16px;color:#363636}
-.rank{font-size:14px}.rank li{margin:6px 0}
+:root{--bg:#f6f6f6;--surface:#fff;--surface-2:#f8f9fa;--surface-3:#eaecf0;--text:#202122;--muted:#54595d;--border:#a2a9b1;--border-light:#eaecf0;--link:#3366cc;--link-visited:#795cb2;--accent:#3366cc;--accent-dark:#2a4b8d;--accent-hover:#447ff5;--notice-bg:#eaf3ff;--notice-border:#a7d7f9;--warn-bg:#fef6e7;--warn-border:#fc3;--error-bg:#fee7e6;--error-border:#d33;--shadow:0 1px 2px rgba(0,0,0,.06)}
+@media(prefers-color-scheme:dark){:root{--bg:#101418;--surface:#1b1f24;--surface-2:#22262c;--surface-3:#2c3138;--text:#eaecf0;--muted:#a2a9b1;--border:#54595d;--border-light:#333a42;--link:#88a3e8;--link-visited:#c5a3ff;--notice-bg:#1d2b3a;--notice-border:#3366cc;--warn-bg:#3a2f14;--warn-border:#a80;--error-bg:#3d1a1a;--error-border:#d33;--shadow:none}}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15.5px;line-height:1.7;-webkit-font-smoothing:antialiased}
+::selection{background:#b3d4fc;color:#000}
+a{color:var(--link);text-decoration:none}
+a:hover{text-decoration:underline}
+a:visited{color:var(--link-visited)}
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+/* Header */
+.topbar{position:sticky;top:0;z-index:50;background:var(--surface);border-bottom:1px solid var(--notice-border);box-shadow:var(--shadow);padding:10px 20px;display:flex;gap:20px;align-items:center}
+.brand{flex:none;line-height:1.15}
+.logo{font-family:Georgia,'Times New Roman',serif;font-size:29px;color:var(--text);letter-spacing:.2px}
+.logo:hover{text-decoration:none}
+.logo:visited{color:var(--text)}
+.tagline{font-size:12px;color:var(--muted)}
+.searchbox{flex:1;max-width:560px;margin:0 auto;display:flex}
+.searchbox input{flex:1;min-width:0;padding:8px 12px;border:1px solid var(--border);border-right:0;border-radius:3px 0 0 3px;font:inherit;font-size:15px;background:var(--surface);color:var(--text)}
+.searchbox input::placeholder{color:var(--muted)}
+.searchbox button{padding:8px 16px;border:1px solid var(--border);border-radius:0 3px 3px 0;background:var(--surface-2);color:var(--text);cursor:pointer;font:inherit}
+.searchbox button:hover{background:var(--surface-3)}
+.personal{flex:none;font-size:13.5px;white-space:nowrap}
+.inline{display:inline}
+.linkbtn{background:none;border:0;color:var(--link);cursor:pointer;font:inherit;padding:0}
+.linkbtn:hover{text-decoration:underline}
+/* Mobile nav (pengganti sidebar di layar kecil) */
+.mobilenav{display:none;background:var(--surface);border-bottom:1px solid var(--border-light);padding:0 12px;overflow-x:auto;white-space:nowrap;-webkit-overflow-scrolling:touch}
+.mobilenav a{display:inline-block;padding:9px 10px;font-size:14px;color:var(--link)}
+.mobilenav a:visited{color:var(--link)}
+/* Layout */
+.wrap{display:flex;max-width:1320px;margin:0 auto;align-items:flex-start;gap:8px;padding:0 12px}
+.sidebar{width:196px;flex:none;padding:20px 12px 32px 8px;font-size:13.5px;position:sticky;top:64px;max-height:calc(100vh - 64px);overflow-y:auto}
+.sidebar h3{font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--border-light);padding-bottom:4px;margin:18px 0 7px;font-weight:600}
+.sidebar h3:first-child{margin-top:0}
+.sidebar ul,.sidebar ol{list-style:none;margin:0;padding:0}
+.sidebar li{margin:1px 0}
+.sidebar li a{display:block;padding:3px 8px;border-radius:3px;color:var(--link)}
+.sidebar li a:visited{color:var(--link)}
+.sidebar li a:hover{background:var(--surface-3);text-decoration:none}
+.sidebar .rank li a{padding-left:8px}
+.main{flex:1;min-width:0;background:var(--surface);border:1px solid var(--notice-border);border-top:0;padding:26px 36px 44px;min-height:82vh}
+.main p{margin:10px 0}
+h1{font-family:Georgia,'Times New Roman',serif;font-weight:normal;font-size:32px;border-bottom:1px solid var(--border);padding-bottom:7px;margin:0 0 6px;line-height:1.25;overflow-wrap:break-word}
+h2{font-family:Georgia,'Times New Roman',serif;font-weight:normal;font-size:23px;border-bottom:1px solid var(--border);padding-bottom:4px;margin:32px 0 12px;line-height:1.3}
+h3{font-size:17.5px;margin:24px 0 8px;line-height:1.35}
+h4{font-size:15.5px;margin:18px 0 6px}
+.subtitle{font-size:13px;color:var(--muted);margin-bottom:16px}
+.editlink{font-family:sans-serif;font-size:12px;margin-left:10px;white-space:nowrap}
+.lead{font-size:16.5px}
+/* Infobox & TOC */
+.infobox{float:right;width:290px;border:1px solid var(--border);background:var(--surface-2);margin:4px 0 18px 24px;font-size:13.5px;line-height:1.55;border-collapse:collapse}
+.infobox th{background:var(--surface-3);text-align:center;padding:8px;font-family:Georgia,serif;font-size:16.5px;font-weight:normal;overflow-wrap:break-word}
+.infobox td{padding:5px 10px;vertical-align:top;border-top:1px solid var(--border-light)}
+.infobox td:first-child{font-weight:bold;width:40%}
+.toc{display:inline-block;border:1px solid var(--border);background:var(--surface-2);padding:12px 20px 12px 16px;margin:12px 0 18px;font-size:14px;min-width:220px}
+.toc-title{text-align:center;font-weight:bold;margin-bottom:4px}
+.toc ol{margin:6px 0;padding-left:22px}
+.toc li{margin:2px 0}
+.toc-l3{margin-left:16px}
+.toc-l4{margin-left:32px}
+/* Daftar artikel */
+.article-list{list-style:none;padding:0;margin:0}
+.article-list li{border-bottom:1px solid var(--border-light);padding:14px 2px}
+.article-list li:last-child{border-bottom:0}
+.article-list .t{font-size:19px;font-family:Georgia,serif;line-height:1.35}
+.meta{font-size:13px;color:var(--muted)}
+.excerpt{color:var(--text);margin-top:3px}
+.catlinks{border:1px solid var(--border);background:var(--surface-2);padding:8px 14px;margin-top:34px;font-size:13.5px;clear:both}
+/* Kotak pemberitahuan */
+.notice{border:1px solid var(--notice-border);background:var(--notice-bg);padding:12px 16px;margin:16px 0;border-radius:3px}
+.warn{border-color:var(--warn-border);background:var(--warn-bg)}
+.error{border:1px solid var(--error-border);background:var(--error-bg);padding:12px 16px;margin:16px 0;border-radius:3px}
+/* Form */
+form .field{margin:14px 0}
+label{display:block;font-weight:bold;margin-bottom:4px}
+label.check{font-weight:normal;display:flex;gap:8px;align-items:flex-start;cursor:pointer}
+label.check input{margin-top:5px;flex:none}
+input[type=text],input[type=password],textarea,select{width:100%;max-width:640px;padding:9px 11px;border:1px solid var(--border);border-radius:3px;font:inherit;background:var(--surface);color:var(--text)}
+input[type=file]{font:inherit;color:var(--text);max-width:100%}
+textarea{max-width:100%;line-height:1.6}
+button.btn{background:var(--accent);color:#fff;border:1px solid var(--accent-dark);border-radius:3px;padding:9px 20px;cursor:pointer;font:inherit;font-weight:600}
+button.btn:hover{background:var(--accent-hover)}
+button.plain{background:var(--surface-2);border:1px solid var(--border);border-radius:3px;padding:7px 15px;cursor:pointer;font:inherit;color:var(--text)}
+button.plain:hover{background:var(--surface-3)}
+details{margin:14px 0}
+summary{cursor:pointer;color:var(--link)}
+/* Tabel */
+table.wikitable{border-collapse:collapse;margin:14px 0;background:var(--surface);font-size:14.5px}
+table.wikitable th,table.wikitable td{border:1px solid var(--border);padding:7px 11px;text-align:left;vertical-align:top}
+table.wikitable th{background:var(--surface-3)}
+table.wikitable tr:nth-child(even) td{background:var(--surface-2)}
+.tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.tablewrap table.wikitable{margin:0}
+/* Hub cards */
+.hubgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px;margin:16px 0}
+.hubcard{border:1px solid var(--border);background:var(--surface-2);border-radius:3px;padding:14px 16px}
+.hubcard .hubname{font-family:Georgia,serif;font-size:19px}
+.hubcard .hubcount{font-size:12.5px;color:var(--muted);margin:2px 0 6px}
+.hubcard p{margin:0;font-size:14px}
+/* Aksi dashboard/artikel */
+.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0}
+.actions a.btnlink{display:inline-block;border:1px solid var(--border);background:var(--surface-2);border-radius:3px;padding:7px 15px;color:var(--link)}
+.actions a.btnlink:visited{color:var(--link)}
+.actions a.btnlink:hover{background:var(--surface-3);text-decoration:none}
+.actions a.primary{background:var(--accent);border-color:var(--accent-dark);color:#fff;font-weight:600}
+.actions a.primary:visited{color:#fff}
+.actions a.primary:hover{background:var(--accent-hover)}
+.statline{font-size:14px;color:var(--muted);margin:6px 0 0}
+/* Chat */
+.chatlog{border:1px solid var(--border);background:var(--surface);margin:16px 0}
+.chatmsg{display:grid;grid-template-columns:150px 150px 1fr auto;gap:12px;padding:9px 14px;border-bottom:1px solid var(--border-light);align-items:baseline}
+.chatmsg:last-child{border-bottom:0}
+.chatmsg:nth-child(even){background:var(--surface-2)}
+.chattime{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.chatauthor{font-weight:600;overflow-wrap:anywhere}
+.chatbody{overflow-wrap:anywhere;white-space:pre-wrap}
+.chatempty{padding:14px;color:var(--muted)}
+.chat-form{display:flex;gap:8px;align-items:flex-end;max-width:860px}
+.chat-form .field{flex:1;margin:0}
+.chat-form input[type=text]{max-width:none}
+.columns{columns:2;column-gap:44px}
+.footer{max-width:1320px;margin:0 auto;padding:18px 24px 28px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--border-light)}
+code{background:var(--surface-2);border:1px solid var(--border-light);padding:0 5px;border-radius:3px;font-size:.92em;overflow-wrap:anywhere}
+pre{background:var(--surface-2);border:1px solid var(--border-light);padding:14px;overflow:auto;border-radius:3px}
+pre code{border:0;background:none;padding:0}
+blockquote{border-left:3px solid var(--border);margin:14px 0 14px 8px;padding:2px 0 2px 16px;color:var(--muted)}
+.rank{font-size:14px}
+.oauth{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0}
+.oauth a,.oauth span{display:inline-flex;align-items:center;gap:9px;border:1px solid var(--border);border-radius:3px;background:var(--surface-2);padding:9px 16px;color:var(--text);font-weight:600}
+.oauth a:visited{color:var(--text)}
+.oauth a:hover{background:var(--surface-3);text-decoration:none}
+.oauth .disabled{opacity:.55;font-weight:normal}
+.oauth .mark{font-family:Georgia,serif;font-size:18px;line-height:1}
+.orline{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:13px;margin:18px 0 4px}
+.orline::before,.orline::after{content:"";flex:1;border-top:1px solid var(--border-light)}
+iframe{max-width:100%}
+/* Responsif */
+@media(max-width:900px){
+  .sidebar{display:none}
+  .mobilenav{display:block}
+  .wrap{padding:0}
+  .main{border-left:0;border-right:0;padding:20px 18px 36px}
+  .topbar{flex-wrap:wrap;gap:8px 14px;padding:10px 14px}
+  .searchbox{order:3;flex-basis:100%;max-width:none;margin:0}
+  .personal{margin-left:auto}
+  .logo{font-size:25px}
+  .tagline{display:none}
+  h1{font-size:27px}
+  h2{font-size:21px}
+  .infobox{float:none;width:100%;margin:0 0 16px}
+  .columns{columns:1}
+  .toc{display:block;min-width:0}
+  .chatmsg{grid-template-columns:1fr auto;gap:2px 10px}
+  .chattime{grid-column:1}
+  .chatauthor{grid-column:1}
+  .chatbody{grid-column:1/-1}
+  .chatmsg form{grid-column:2;grid-row:1}
+  .chat-form{flex-direction:column;align-items:stretch}
+  .chat-form button.btn{width:100%}
+  input[type=text],input[type=password],select{max-width:none}
+  button.btn{width:100%;padding:11px 20px}
+  .actions button.plain,.actions a.btnlink{flex:1;text-align:center}
+  .footer{padding:16px 18px 24px}
+}
 </style></head><body>
-<header class="topbar"><div><a class="logo" href="/">Zlapors</a><div class="tagline">Artikel publik, penulis pseudonim</div></div>
+<header class="topbar"><div class="brand"><a class="logo" href="/">Zlapors</a><div class="tagline">Artikel publik, penulis pseudonim</div></div>
 <form class="searchbox" action="/cari" method="get" role="search"><input name="q" placeholder="Cari artikel, tag, hub, penulis…" aria-label="Cari"><button>Cari</button></form>
 <nav class="personal">${auth}</nav></header>
+<nav class="mobilenav" aria-label="Navigasi"><a href="/">Utama</a><a href="/terbaru">Terbaru</a><a href="/populer">Populer</a><a href="/acak">Acak</a><a href="/hubs">Hubs</a><a href="/chat">Chat</a><a href="/dashboard">Dashboard</a><a href="/privasi">Privasi</a></nav>
 <div class="wrap">
 <nav class="sidebar">
 <h3>Navigasi</h3><ul><li><a href="/">Halaman Utama</a></li><li><a href="/terbaru">Artikel terbaru</a></li><li><a href="/populer">Artikel populer</a></li><li><a href="/acak">Artikel acak</a></li><li><a href="/hubs">Hubs</a></li><li><a href="/chat">Chat publik</a></li></ul>
@@ -217,7 +477,7 @@ function articleList(rows){
   if(!rows.length)return `<p><em>Belum ada artikel di sini.</em></p>`;
   return `<ul class="article-list">${rows.map(a=>`<li><a class="t" href="/artikel/${esc(a.slug)}">${esc(a.title)}</a>
 <div class="meta">${a.anonymous?"oleh <em>Anonim</em>":`oleh <a href="/penulis/${esc(a.author_name)}">${esc(a.author_name)}</a>`} · ${fmtDate(a.created_at)} · <a href="/kategori/${slugify(a.category)}">${esc(a.category)}</a> · ${a.views} kali dibaca</div>
-<div>${esc(excerpt(a.body))}</div></li>`).join("")}</ul>`;
+<div class="excerpt">${esc(excerpt(a.body))}</div></li>`).join("")}</ul>`;
 }
 async function rateLimit(env,bucket,limit,windowSec){
   const t=now();const row=await env.DB.prepare("SELECT * FROM attempts WHERE bucket=?").bind(bucket).first();
@@ -232,10 +492,10 @@ async function homePage(env,user){
   const hubs=(await env.DB.prepare("SELECT h.*,(SELECT COUNT(*) FROM articles a WHERE a.hub_slug=h.slug AND a.status='published') n FROM hubs h ORDER BY n DESC,h.name LIMIT 12").all()).results;
   const stats=await env.DB.prepare("SELECT (SELECT COUNT(*) FROM articles WHERE status='published') articles,(SELECT COUNT(*) FROM users WHERE role!='system') authors,(SELECT COUNT(*) FROM hubs) hubs").first();
   const content=`<h1>Zlapors</h1><div class="subtitle">Ensiklopedia artikel publik dari penulis pseudonim</div>
-<p><strong>Zlapors</strong> adalah website artikel publik yang mengutamakan privasi penulis. Penulis memakai nama samaran, email tidak diminta, dan pembaca dapat mencari artikel berdasarkan kata kunci, kategori, tag, hub, atau penulis tanpa membuat akun.</p>
+<p class="lead"><strong>Zlapors</strong> adalah website artikel publik yang mengutamakan privasi penulis. Penulis memakai nama samaran, email tidak diminta, dan pembaca dapat mencari artikel berdasarkan kata kunci, kategori, tag, hub, atau penulis tanpa membuat akun.</p>
 <div class="notice">Saat ini ada <strong>${stats.articles}</strong> artikel dari <strong>${stats.authors}</strong> penulis samaran dalam <strong>${stats.hubs}</strong> hub. <a href="/daftar">Buat akun samaran</a> untuk mulai menulis, atau <a href="/artikel/privasi-penulis-di-zlapors-yang-dilindungi-dan-batasnya">baca cara privasi bekerja</a>.</div>
 <h2>Artikel terbaru</h2>${articleList(latest)}
-<h2>Hubs</h2><div class="columns"><ul>${hubs.map(h=>`<li><a href="/hub/${esc(h.slug)}">${esc(h.name)}</a> (${h.n} artikel) — ${esc(h.description)}</li>`).join("")}</ul></div>`;
+<h2>Hubs</h2><div class="hubgrid">${hubs.map(h=>`<div class="hubcard"><a class="hubname" href="/hub/${esc(h.slug)}">${esc(h.name)}</a><div class="hubcount">${h.n} artikel</div><p>${esc(h.description)}</p></div>`).join("")}</div>`;
   const side=`<h3>Artikel populer</h3><ol class="rank">${popular.map(a=>`<li><a href="/artikel/${esc(a.slug)}">${esc(a.title)}</a></li>`).join("")}</ol>`;
   return html(layout({title:"Halaman Utama",user,content,sidebarExtra:side}));
 }
@@ -272,10 +532,10 @@ ${hub?`<tr><td>Hub</td><td><a href="/hub/${esc(hub.slug)}">${esc(hub.name)}</a><
 <tr><td>Diperbarui</td><td>${fmtDate(a.updated_at)}</td></tr>
 <tr><td>Dibaca</td><td>${a.views+1} kali</td></tr>
 <tr><td>Status</td><td>${a.status==="published"?"Publik":esc(a.status)}</td></tr></table>`;
-  const actions=user?`<p>
+  const actions=user?`<div class="actions">
 <form class="inline" method="post" action="/bookmark/${a.id}"><input type="hidden" name="csrf" value="${esc(user.csrf)}"><button class="plain">${bookmarked?"Hapus bookmark":"Bookmark"}</button></form>
 ${!a.anonymous&&user.id!==a.author_id?`<form class="inline" method="post" action="/ikuti/${a.author_id}"><input type="hidden" name="csrf" value="${esc(user.csrf)}"><button class="plain">Ikuti / berhenti mengikuti penulis</button></form>`:""}
-${user.id===a.author_id?`<a href="/tulis/${a.id}">Sunting artikel</a>`:""}</p>
+${user.id===a.author_id?`<a class="btnlink" href="/tulis/${a.id}">Sunting artikel</a>`:""}</div>
 <details><summary>Laporkan artikel ini</summary><form method="post" action="/lapor/${a.id}"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
 <div class="field"><label>Alasan laporan</label><input type="text" name="reason" maxlength="300" required></div><button class="plain">Kirim laporan</button></form></details>`
   :`<p class="meta"><a href="/masuk">Masuk</a> untuk bookmark, mengikuti penulis, atau melaporkan artikel.</p>`;
@@ -292,8 +552,7 @@ async function listPage(env,user,title,subtitle,rows){
 async function hubsPage(env,user){
   const hubs=(await env.DB.prepare("SELECT h.*,(SELECT COUNT(*) FROM articles a WHERE a.hub_slug=h.slug AND a.status='published') n FROM hubs h ORDER BY h.name").all()).results;
   const content=`<h1>Hubs</h1><div class="subtitle">Ruang topik untuk mengelompokkan artikel</div>
-<table class="wikitable"><tr><th>Hub</th><th>Artikel</th><th>Keterangan</th></tr>
-${hubs.map(h=>`<tr><td><a href="/hub/${esc(h.slug)}">${esc(h.name)}</a></td><td>${h.n}</td><td>${esc(h.description)}</td></tr>`).join("")}</table>
+<div class="hubgrid">${hubs.map(h=>`<div class="hubcard"><a class="hubname" href="/hub/${esc(h.slug)}">${esc(h.name)}</a><div class="hubcount">${h.n} artikel</div><p>${esc(h.description)}</p></div>`).join("")}</div>
 ${user?`<h2>Buat hub baru</h2><form method="post" action="/hubs"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
 <div class="field"><label>Nama hub</label><input type="text" name="name" maxlength="60" required></div>
 <div class="field"><label>Keterangan</label><input type="text" name="description" maxlength="240"></div>
@@ -323,17 +582,18 @@ ${user&&user.id!==author.id?`<form method="post" action="/ikuti/${author.id}"><i
 <h2>Artikel</h2>${articleList(rows)}`;
   return html(layout({title:`Penulis ${author.username}`,user,content}));
 }
-function authPage(user,mode,error=""){
+function authPage(env,user,mode,error=""){
   const isReg=mode==="daftar";
   const content=`<h1>${isReg?"Buat akun samaran":"Masuk"}</h1><div class="subtitle">${isReg?"Tanpa email, tanpa nama asli":"Gunakan username samaranmu"}</div>
 ${error?`<div class="error">${esc(error)}</div>`:""}
+${oauthButtons(env)}
 ${isReg?`<div class="notice">Pilih username yang tidak terhubung dengan identitas aslimu. Kode pemulihan akan ditampilkan <strong>sekali</strong> setelah pendaftaran; simpan baik-baik karena email pemulihan tidak ada.</div>`:""}
 <form method="post" action="/${mode}">
 <div class="field"><label>Username samaran</label><input type="text" name="username" pattern="[A-Za-z0-9_]{3,30}" required autocomplete="username"></div>
 <div class="field"><label>Kata sandi</label><input type="password" name="password" minlength="10" required autocomplete="${isReg?"new-password":"current-password"}"></div>
 ${isReg?`<div class="field"><label>Kode klaim admin (khusus pemilik situs, boleh kosong)</label><input type="password" name="admin_claim" autocomplete="off"></div>`:""}
 <button class="btn">${isReg?"Buat akun":"Masuk"}</button></form>
-<p>${isReg?`Sudah punya akun? <a href="/masuk">Masuk</a>`:`Belum punya akun? <a href="/daftar">Buat akun samaran</a>`}</p>`;
+<p>${isReg?`Sudah punya akun? <a href="/masuk">Masuk</a>`:`Belum punya akun? <a href="/daftar">Buat akun samaran</a> · <a href="/lupa-password">Lupa kata sandi?</a>`}</p>`;
   return html(layout({title:isReg?"Buat akun":"Masuk",user,content}),error?400:200);
 }
 async function makeSession(env,userId){
@@ -350,11 +610,20 @@ async function dashboardPage(env,user){
 <table class="infobox"><tr><th colspan="2">${esc(user.username)}</th></tr>
 <tr><td>Artikel</td><td>${mine.length}</td></tr><tr><td>Bookmark</td><td>${stats.bookmarks}</td></tr>
 <tr><td>Mengikuti</td><td>${stats.following} penulis</td></tr><tr><td>Pengikut</td><td>${stats.followers}</td></tr></table>
-<p><a href="/tulis"><strong>Tulis artikel baru</strong></a> · <a href="/bookmark">Bookmark</a> · <a href="/mengikuti">Penulis diikuti</a> · <a href="/penulis/${esc(user.username)}">Profil publik</a> · <a href="/ekspor">Ekspor data saya (JSON)</a></p>
+<div class="actions"><a class="btnlink primary" href="/tulis">Tulis artikel baru</a><a class="btnlink" href="/bookmark">Bookmark</a><a class="btnlink" href="/mengikuti">Penulis diikuti</a><a class="btnlink" href="/penulis/${esc(user.username)}">Profil publik</a><a class="btnlink" href="/ekspor">Ekspor data (JSON)</a></div>
 <h2>Artikel saya</h2>
-${mine.length?`<table class="wikitable"><tr><th>Judul</th><th>Status</th><th>Anonim</th><th>Dibaca</th><th>Aksi</th></tr>
+${mine.length?`<div class="tablewrap"><table class="wikitable"><tr><th>Judul</th><th>Status</th><th>Anonim</th><th>Dibaca</th><th>Aksi</th></tr>
 ${mine.map(a=>`<tr><td><a href="/artikel/${esc(a.slug)}">${esc(a.title)}</a></td><td>${esc(a.status)}</td><td>${a.anonymous?"Ya":"Tidak"}</td><td>${a.views}</td>
-<td><a href="/tulis/${a.id}">Sunting</a> · <form class="inline" method="post" action="/artikel/${a.id}/hapus" onsubmit="return confirm('Hapus artikel ini permanen?')"><input type="hidden" name="csrf" value="${esc(user.csrf)}"><button class="linkbtn">Hapus</button></form></td></tr>`).join("")}</table>`:"<p>Belum ada artikel. <a href='/tulis'>Tulis yang pertama</a>.</p>"}
+<td><a href="/tulis/${a.id}">Sunting</a> · <form class="inline" method="post" action="/artikel/${a.id}/hapus" onsubmit="return confirm('Hapus artikel ini permanen?')"><input type="hidden" name="csrf" value="${esc(user.csrf)}"><button class="linkbtn">Hapus</button></form></td></tr>`).join("")}</table></div>`:"<p>Belum ada artikel. <a href='/tulis'>Tulis yang pertama</a>.</p>"}
+<h2>Login Google / GitHub</h2>
+<p class="meta">Hubungkan akun Google/GitHub agar bisa masuk tanpa kata sandi. Yang disimpan hanya hash ID penyedia, bukan email atau nama asli.</p>
+<div class="oauth">${["google","github"].map(pr=>oauthReady(env,pr)
+  ? `<a href="/auth/${pr}?link=1"><span class="mark">${OAUTH[pr].mark}</span> Hubungkan ${OAUTH[pr].label}</a>`
+  : `<span class="disabled"><span class="mark">${OAUTH[pr].mark}</span> ${OAUTH[pr].label} (belum aktif)</span>`).join("")}</div>
+<h2>Kode pemulihan</h2>
+<p class="meta">Kode pemulihan dipakai di halaman <a href="/lupa-password">lupa kata sandi</a>. Membuat kode baru membatalkan kode lama.</p>
+<form method="post" action="/kode-pemulihan"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
+<button class="plain">Buat kode pemulihan baru</button></form>
 <h2>Profil</h2><form method="post" action="/profil"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
 <div class="field"><label>Nama tampil (samaran)</label><input type="text" name="display_name" maxlength="60" value="${esc(user.display_name||"")}"></div>
 <div class="field"><label>Lokasi (opsional, umum saja)</label><input type="text" name="location" maxlength="80" value="${esc(user.location||"")}"></div>
@@ -362,9 +631,9 @@ ${mine.map(a=>`<tr><td><a href="/artikel/${esc(a.slug)}">${esc(a.title)}</a></td
 <div class="field"><label>Bio publik (jangan tulis identitas asli)</label><textarea name="bio" rows="3" maxlength="500">${esc(user.bio||"")}</textarea></div>
 <button class="btn">Simpan bio</button></form>
 ${user.role==="admin"?`<h2>Moderasi — laporan terbuka (${reports.length})</h2>
-${reports.length?`<table class="wikitable"><tr><th>Artikel</th><th>Alasan</th><th>Aksi</th></tr>${reports.map(r=>`<tr><td><a href="/artikel/${esc(r.slug)}">${esc(r.title)}</a></td><td>${esc(r.reason)}</td>
+${reports.length?`<div class="tablewrap"><table class="wikitable"><tr><th>Artikel</th><th>Alasan</th><th>Aksi</th></tr>${reports.map(r=>`<tr><td><a href="/artikel/${esc(r.slug)}">${esc(r.title)}</a></td><td>${esc(r.reason)}</td>
 <td><form class="inline" method="post" action="/moderasi/${r.id}"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
-<button class="plain" name="action" value="hide">Sembunyikan artikel</button> <button class="plain" name="action" value="dismiss">Abaikan laporan</button></form></td></tr>`).join("")}</table>`:"<p>Tidak ada laporan terbuka.</p>"}`:""}
+<button class="plain" name="action" value="hide">Sembunyikan artikel</button> <button class="plain" name="action" value="dismiss">Abaikan laporan</button></form></td></tr>`).join("")}</table></div>`:"<p>Tidak ada laporan terbuka.</p>"}`:""}
 <h2>Zona berbahaya</h2><div class="warn notice">Menghapus akun menghapus artikel, bookmark, dan hubungan follow milikmu secara permanen.</div>
 <form method="post" action="/hapus-akun"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
 <div class="field"><label>Ketik username untuk konfirmasi</label><input type="text" name="confirm" required></div>
@@ -390,7 +659,7 @@ ${a?"":`<div class="notice"><strong>Impor dari file:</strong> unggah .md, .txt, 
 <option value="html" ${a?.format==="html"?"selected":""}>HTML + CSS + JavaScript (sandbox terisolasi)</option></select>
 <div class="meta">Mode HTML menjalankan kode hanya di iframe sandbox tanpa akses sesi/cookie/jaringan.</div></div>
 <div class="field"><label>Isi artikel</label><textarea name="body" rows="24" maxlength="60000" required placeholder="Tulis ringkasan pembuka…&#10;&#10;## Bagian pertama&#10;Isi…">${esc(a?.body||"")}</textarea></div>
-<div class="field"><label><input type="checkbox" name="anonymous" value="1" ${a?.anonymous?"checked":""}> Terbitkan sebagai Anonim (username tidak ditampilkan)</label></div>
+<div class="field"><label class="check"><input type="checkbox" name="anonymous" value="1" ${a?.anonymous?"checked":""}> Terbitkan sebagai Anonim (username tidak ditampilkan)</label></div>
 <div class="field"><label>Status</label><select name="status"><option value="published" ${a?.status==="published"?"selected":""}>Publik</option><option value="draft" ${a?.status==="draft"?"selected":""}>Draf</option></select></div>
 <button class="btn">${a?"Simpan perubahan":"Terbitkan"}</button></form>`;
   return html(layout({title:a?"Sunting artikel":"Tulis artikel",user,content}));
@@ -401,13 +670,13 @@ async function chatPage(env,user){
   const msgs=(await env.DB.prepare("SELECT c.*,u.username FROM chat_messages c JOIN users u ON u.id=c.user_id ORDER BY c.id DESC LIMIT 100").all()).results.reverse();
   const content=`<h1>Chat publik</h1><div class="subtitle">Ruang obrolan pseudonim — jangan bagikan data pribadi</div>
 <meta http-equiv="refresh" content="30">
-<table class="wikitable" style="width:100%"><tr><th style="width:180px">Waktu</th><th style="width:160px">Penulis</th><th>Pesan</th>${user&&user.role==="admin"?"<th>Aksi</th>":""}</tr>
-${msgs.map(m=>`<tr><td class="meta">${new Date(m.created_at*1000).toLocaleString("id-ID",{timeZone:"Asia/Jakarta"})}</td>
-<td><a href="/penulis/${esc(m.username)}">${esc(m.username)}</a></td><td>${esc(m.body)}</td>
-${user&&user.role==="admin"?`<td><form method="post" action="/chat/${m.id}/hapus"><input type="hidden" name="csrf" value="${esc(user.csrf)}"><button class="linkbtn">Hapus</button></form></td>`:""}</tr>`).join("")||'<tr><td colspan="3"><em>Belum ada pesan.</em></td></tr>'}
-</table>
-${user?`<form method="post" action="/chat"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
-<div class="field"><label>Pesan sebagai ${esc(user.username)}</label><input type="text" name="body" maxlength="500" required placeholder="Tulis pesan…"></div>
+<div class="chatlog">
+${msgs.map(m=>`<div class="chatmsg"><span class="chattime">${new Date(m.created_at*1000).toLocaleString("id-ID",{timeZone:"Asia/Jakarta",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}</span>
+<a class="chatauthor" href="/penulis/${esc(m.username)}">${esc(m.username)}</a><span class="chatbody">${esc(m.body)}</span>
+${user&&user.role==="admin"?`<form method="post" action="/chat/${m.id}/hapus"><input type="hidden" name="csrf" value="${esc(user.csrf)}"><button class="linkbtn">Hapus</button></form>`:""}</div>`).join("")||'<div class="chatempty"><em>Belum ada pesan. Jadilah yang pertama menyapa.</em></div>'}
+</div>
+${user?`<form class="chat-form" method="post" action="/chat"><input type="hidden" name="csrf" value="${esc(user.csrf)}">
+<div class="field"><label>Pesan sebagai ${esc(user.username)}</label><input type="text" name="body" maxlength="500" required placeholder="Tulis pesan…" autocomplete="off"></div>
 <button class="btn">Kirim</button></form>`:`<p><a href="/masuk">Masuk</a> untuk ikut chat. Membaca chat tidak perlu akun.</p>`}`;
   return html(layout({title:"Chat publik",user,content}));
 }
@@ -434,8 +703,14 @@ export default {
         if(path==="/chat")return chatPage(env,user);
         if(path.startsWith("/hub/"))return hubPage(env,user,decodeURIComponent(path.slice(5)));
         if(path.startsWith("/penulis/"))return authorPage(env,user,decodeURIComponent(path.slice(9)));
-        if(path==="/masuk")return user?redirect("/dashboard"):authPage(user,"masuk");
-        if(path==="/daftar")return user?redirect("/dashboard"):authPage(user,"daftar");
+        if(path==="/auth/google")return oauthStart(env,"google",url,user);
+        if(path==="/auth/github")return oauthStart(env,"github",url,user);
+        if(path==="/auth/google/callback")return oauthCallback(env,"google",url,req,user);
+        if(path==="/auth/github/callback")return oauthCallback(env,"github",url,req,user);
+        if(path==="/auth/selesai")return user?redirect("/dashboard"):oauthFinishPage(env,req,user);
+        if(path==="/lupa-password")return user?redirect("/dashboard"):forgotPage(user);
+        if(path==="/masuk")return user?redirect("/dashboard"):authPage(env,user,"masuk");
+        if(path==="/daftar")return user?redirect("/dashboard"):authPage(env,user,"daftar");
         if(path==="/dashboard")return dashboardPage(env,user);
         if(path==="/tulis")return editorPage(env,user,null);
         const em=path.match(/^\/tulis\/(\d+)$/);if(em)return editorPage(env,user,+em[1]);
@@ -450,7 +725,7 @@ export default {
           <h2>Artikel terbaru dari mereka</h2>${articleList(r)}`}));}
         if(path==="/privasi")return html(layout({title:"Privasi",user,content:`<h1>Kebijakan privasi Zlapors</h1><div class="subtitle">Ditulis apa adanya, termasuk batasnya</div>
 <h2>Data yang dikumpulkan</h2><ul><li>Username samaran, hash kata sandi (PBKDF2), hash kode pemulihan, bio yang kamu tulis.</li>
-<li>Artikel, draf, bookmark, follow, dan laporan yang kamu buat.</li><li>Sesi login (hash token) agar kamu tetap masuk.</li></ul>
+<li>Artikel, draf, bookmark, follow, dan laporan yang kamu buat.</li><li>Sesi login (hash token) agar kamu tetap masuk.</li><li>Bila kamu menghubungkan Google/GitHub: hash ID akun penyedia saja, tanpa email dan tanpa nama asli.</li></ul>
 <h2>Data yang tidak dikumpulkan aplikasi</h2><ul><li>Nama asli, email, nomor telepon — tidak diminta.</li>
 <li>Alamat IP pembaca/penulis — tidak disimpan aplikasi.</li><li>Analitik, iklan, dan pelacak pihak ketiga — tidak dipasang.</li></ul>
 <h2>Batas kejujuran</h2><p>Hosting dan jaringan (Cloudflare) memproses metadata koneksi untuk mengantarkan halaman dan keamanan; itu di luar kendali aplikasi. Artikel anonim tidak menampilkan username ke publik, tetapi tetap terhubung ke akun di basis data untuk penyuntingan dan moderasi. Isi tulisan dapat mengungkap identitas bila penulis memasukkan detail pribadi.</p>
@@ -472,17 +747,16 @@ export default {
         const needCsrf=()=>user&&timingEq(form.get("csrf")||"",user.csrf);
         if(path==="/daftar"){
           const username=String(form.get("username")||"").trim(),password=String(form.get("password")||"");
-          if(!/^[A-Za-z0-9_]{3,30}$/.test(username))return authPage(user,"daftar","Username harus 3–30 karakter huruf, angka, atau garis bawah.");
-          if(password.length<10)return authPage(user,"daftar","Kata sandi minimal 10 karakter.");
-          if(!(await rateLimit(env,`reg:${username.toLowerCase()}`,5,3600)))return authPage(user,"daftar","Terlalu banyak percobaan. Coba lagi nanti.");
+          if(!/^[A-Za-z0-9_]{3,30}$/.test(username))return authPage(env,user,"daftar","Username harus 3–30 karakter huruf, angka, atau garis bawah.");
+          if(password.length<10)return authPage(env,user,"daftar","Kata sandi minimal 10 karakter.");
+          if(!(await rateLimit(env,`reg:${username.toLowerCase()}`,5,3600)))return authPage(env,user,"daftar","Terlalu banyak percobaan. Coba lagi nanti.");
           const exists=await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE").bind(username).first();
-          if(exists)return authPage(user,"daftar","Username sudah dipakai. Pilih nama samaran lain.");
+          if(exists)return authPage(env,user,"daftar","Username sudah dipakai. Pilih nama samaran lain.");
           const salt=randToken(16),recovery=randToken(18);
-          let role="author";
-          const claim=String(form.get("admin_claim")||"");
-          if(claim&&env.ADMIN_CLAIM_HASH&&timingEq(await sha256(claim),env.ADMIN_CLAIM_HASH))role="admin";
+          const role=await adminClaimRole(env,String(form.get("admin_claim")||""));
           const res=await env.DB.prepare("INSERT INTO users(username,pass_hash,salt,recovery_hash,role,created_at) VALUES(?,?,?,?,?,?)")
             .bind(username,await hashPass(password,salt),salt,await sha256(recovery),role,now()).run();
+          await consumeAdminClaim(env,role);
           const cookie=await makeSession(env,res.meta.last_row_id);
           const content=`<h1>Akun ${esc(username)} dibuat</h1><div class="subtitle">Simpan kode pemulihan ini sekarang</div>
 <div class="warn notice"><strong>Kode pemulihan (ditampilkan sekali):</strong><br><code style="font-size:18px">${esc(recovery)}</code><br>
@@ -492,10 +766,57 @@ Tanpa email, kode ini satu-satunya jalan pemulihan akun. Jangan bagikan ke siapa
         }
         if(path==="/masuk"){
           const username=String(form.get("username")||"").trim(),password=String(form.get("password")||"");
-          if(!(await rateLimit(env,`login:${username.toLowerCase()}`,10,900)))return authPage(user,"masuk","Terlalu banyak percobaan masuk. Tunggu 15 menit.");
+          if(!(await rateLimit(env,`login:${username.toLowerCase()}`,10,900)))return authPage(env,user,"masuk","Terlalu banyak percobaan masuk. Tunggu 15 menit.");
           const row=await env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE").bind(username).first();
-          if(!row||row.banned||!timingEq(await hashPass(password,row.salt),row.pass_hash))return authPage(user,"masuk","Username atau kata sandi salah.");
+          if(!row||row.banned||!timingEq(await hashPass(password,row.salt),row.pass_hash))return authPage(env,user,"masuk","Username atau kata sandi salah.");
           return redirect("/dashboard",{"set-cookie":await makeSession(env,row.id)});
+        }
+        if(path==="/lupa-password"){
+          const username=String(form.get("username")||"").trim();
+          const recovery=String(form.get("recovery")||"").trim();
+          const password=String(form.get("password")||"");
+          if(password.length<10)return forgotPage(user,"Kata sandi baru minimal 10 karakter.");
+          if(!(await rateLimit(env,`recover:${username.toLowerCase()}`,5,900)))return forgotPage(user,"Terlalu banyak percobaan pemulihan. Tunggu 15 menit.");
+          const row=await env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE").bind(username).first();
+          if(!row||row.banned||!row.recovery_hash||!timingEq(await sha256(recovery),row.recovery_hash))
+            return forgotPage(user,"Username atau kode pemulihan salah.");
+          const salt=randToken(16),newRecovery=randToken(18);
+          await env.DB.prepare("UPDATE users SET pass_hash=?,salt=?,recovery_hash=? WHERE id=?")
+            .bind(await hashPass(password,salt),salt,await sha256(newRecovery),row.id).run();
+          await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(row.id).run();
+          const cookie=await makeSession(env,row.id);
+          const content=`<h1>Kata sandi diganti</h1><div class="subtitle">Simpan kode pemulihan baru ini sekarang</div>
+<div class="warn notice"><strong>Kode pemulihan baru (ditampilkan sekali):</strong><br><code style="font-size:18px">${esc(newRecovery)}</code><br>
+Kode lama sudah tidak berlaku. Semua sesi login lama telah dikeluarkan.</div>
+<p><a href="/dashboard">Ke dashboard</a></p>`;
+          return html(layout({title:"Kata sandi diganti",user:{username:row.username,csrf:""},content}),200,{"set-cookie":cookie});
+        }
+        if(path==="/auth/selesai"){
+          const pending=cookieVal(req,"zl_oauth_pending");
+          const row=pending?await env.DB.prepare("SELECT * FROM oauth_pending WHERE token_hash=? AND expires_at>?").bind(await sha256(pending),now()).first():null;
+          if(!row)return html(layout({title:"Sesi login kedaluwarsa",user,content:"<h1>Sesi login kedaluwarsa</h1><p><a href='/masuk'>Masuk lagi</a></p>"}),400);
+          const username=String(form.get("username")||"").trim(),password=String(form.get("password")||"");
+          if(!/^[A-Za-z0-9_]{3,30}$/.test(username))return oauthFinishPage(env,req,user,"Username harus 3–30 karakter huruf, angka, atau garis bawah.");
+          if(password&&password.length<10)return oauthFinishPage(env,req,user,"Kata sandi minimal 10 karakter, atau kosongkan.");
+          const exists=await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE").bind(username).first();
+          if(exists)return oauthFinishPage(env,req,user,"Username sudah dipakai. Pilih nama samaran lain.");
+          const salt=randToken(16),recovery=randToken(18);
+          const role=await adminClaimRole(env,String(form.get("admin_claim")||""));
+          const res=await env.DB.prepare("INSERT INTO users(username,pass_hash,salt,recovery_hash,role,created_at) VALUES(?,?,?,?,?,?)")
+            .bind(username,await hashPass(password||randToken(32),salt),salt,await sha256(recovery),role,now()).run();
+          await env.DB.prepare("INSERT INTO oauth_accounts(provider,provider_id_hash,user_id,created_at) VALUES(?,?,?,?)")
+            .bind(row.provider,row.provider_id_hash,res.meta.last_row_id,now()).run();
+          await env.DB.prepare("DELETE FROM oauth_pending WHERE token_hash=?").bind(await sha256(pending)).run();
+          await consumeAdminClaim(env,role);
+          const cookie=await makeSession(env,res.meta.last_row_id);
+          const content=`<h1>Akun ${esc(username)} dibuat</h1><div class="subtitle">Simpan kode pemulihan ini sekarang</div>
+<div class="warn notice"><strong>Kode pemulihan (ditampilkan sekali):</strong><br><code style="font-size:18px">${esc(recovery)}</code><br>
+Kode ini untuk halaman lupa kata sandi. Jangan bagikan ke siapa pun.</div>
+<p><a href="/tulis">Tulis artikel pertama</a> · <a href="/dashboard">Ke dashboard</a></p>`;
+          return new Response(layout({title:"Akun dibuat",user:{username,csrf:""},content}),
+            {status:200,headers:{"content-type":"text/html; charset=utf-8","x-content-type-options":"nosniff","referrer-policy":"no-referrer","x-frame-options":"DENY",
+            "content-security-policy":"default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'self'; form-action 'self'",
+            "set-cookie":[cookie,"zl_oauth_pending=; Path=/auth; HttpOnly; Secure; SameSite=Lax; Max-Age=0"]}});
         }
         if(!user)return redirect("/masuk");
         if(!needCsrf())return html(layout({title:"Ditolak",user,content:"<h1>Permintaan ditolak</h1><p>Token keamanan tidak cocok. Muat ulang halaman dan coba lagi.</p>"}),403);
@@ -597,6 +918,14 @@ Tanpa email, kode ini satu-satunya jalan pemulihan akun. Jangan bagikan ke siapa
           if(name.length>=3)await env.DB.prepare("INSERT OR IGNORE INTO hubs(slug,name,description,owner_id,created_at) VALUES(?,?,?,?,?)").bind(slugify(name),name,desc,user.id,now()).run();
           return redirect(`/hub/${slugify(name)}`);
         }
+        if(path==="/kode-pemulihan"){
+          const recovery=randToken(18);
+          await env.DB.prepare("UPDATE users SET recovery_hash=? WHERE id=?").bind(await sha256(recovery),user.id).run();
+          const content=`<h1>Kode pemulihan baru</h1><div class="subtitle">Ditampilkan sekali, kode lama tidak berlaku lagi</div>
+<div class="warn notice"><strong>Kode pemulihan:</strong><br><code style="font-size:18px">${esc(recovery)}</code></div>
+<p><a href="/dashboard">Kembali ke dashboard</a></p>`;
+          return html(layout({title:"Kode pemulihan baru",user,content}));
+        }
         if(path==="/profil"){
           let website=String(form.get("website")||"").trim().slice(0,200);
           if(website&&!/^https:\/\/[^\s]+$/.test(website))website="";
@@ -610,6 +939,7 @@ Tanpa email, kode ini satu-satunya jalan pemulihan akun. Jangan bagikan ke siapa
           await env.DB.prepare("DELETE FROM follows WHERE user_id=? OR author_id=?").bind(user.id,user.id).run();
           await env.DB.prepare("DELETE FROM articles WHERE author_id=?").bind(user.id).run();
           await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id).run();
+          await env.DB.prepare("DELETE FROM oauth_accounts WHERE user_id=?").bind(user.id).run();
           await env.DB.prepare("DELETE FROM users WHERE id=?").bind(user.id).run();
           return redirect("/",{"set-cookie":"zl_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"});
         }

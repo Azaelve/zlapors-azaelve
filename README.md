@@ -37,3 +37,30 @@ Deploy: buat D1 `zlapors`, pasang binding DB dan variabel `ADMIN_CLAIM_HASH`
 - Keamanan: PBKDF2, sesi hash + cookie HttpOnly/Secure/SameSite, CSRF semua POST login,
   rate limit daftar/masuk/posting/chat, header CSP/nosniff/frame-deny/referrer-policy,
   markdown selalu di-escape sebelum render.
+
+## Login Google / GitHub, lupa kata sandi, admin
+- Tombol **Lanjut dengan Google / GitHub** di halaman masuk & daftar. Pengguna baru
+  tetap memilih username samaran sendiri; yang disimpan hanya hash ID akun penyedia,
+  tanpa email dan tanpa nama asli. Akun lama bisa menghubungkan Google/GitHub dari dashboard.
+- **Lupa kata sandi** di `/lupa-password`: username + kode pemulihan + kata sandi baru.
+  Berhasil = kode pemulihan berganti dan semua sesi lama dikeluarkan. Kode pemulihan
+  baru juga bisa dibuat dari dashboard.
+- **Kode klaim admin**: isi kolom "Kode klaim admin" saat membuat akun untuk menjadi
+  admin/moderator. Kode hanya bisa dipakai **sekali**; yang tersimpan di server hanya
+  hash-nya (`ADMIN_CLAIM_HASH`), kode aslinya tidak ada di repo ini.
+
+### Mengaktifkan OAuth (pemilik situs)
+Kode OAuth sudah siap; tombol aktif otomatis begitu empat variabel ini dipasang
+sebagai secret Worker (jangan commit nilainya ke repo):
+
+- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`
+- `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`
+
+Google: buat OAuth client (Web application) di Google Cloud Console, tambahkan
+Authorized redirect URI `https://azaelve.cv/auth/google/callback`
+(dan `https://www.azaelve.cv/auth/google/callback` bila dipakai).
+GitHub: Settings → Developer settings → OAuth Apps → New OAuth App,
+Homepage URL `https://azaelve.cv`, Authorization callback URL
+`https://azaelve.cv/auth/github/callback`.
+Selama variabel belum dipasang, tombol tampil "(belum aktif)" dan login username
+samaran tetap berjalan normal.
